@@ -1513,6 +1513,18 @@ body.fullscreen-mode .edge-lyric {
     display: block;
 }
 
+/* 바 모드: 왼쪽으로 밀려 사라지는 이전 가사의 복제본 */
+.bar-lyric-ghost {
+    position: absolute;
+    top: 50%;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+body.fullscreen-mode .bar-lyric-ghost {
+    display: none;
+}
+
 /* 위로 밀려 사라지는 이전 가사의 복제본 */
 .lyric-ghost {
     position: fixed;

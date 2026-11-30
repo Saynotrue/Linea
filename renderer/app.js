@@ -746,13 +746,19 @@ function updateLyrics(prev, current, next, prev2 = '', next2 = '') {
         return;
     }
 
+    // 위젯(바) 모드: 한 줄씩 넘어갈 때는 전체화면처럼 가로로 미끄러지며 이동
+    if (barLyricStep([prevEl, currentEl, nextEl], [prev, current, next], container, lpCurrentEl)) return;
+
     // 위젯(바) 모드: 짧게 페이드아웃 → 글자 교체 → 가로 중앙 정렬 후 페이드인
     [prevEl, currentEl, nextEl].forEach(el => {
         if (el) el.style.setProperty('opacity', '0', 'important');
     });
     if (lpCurrentEl) lpCurrentEl.style.opacity = '0';
 
+    const seq = ++lyricAnimSeq;
     setTimeout(() => {
+        // 기다리는 사이 다음 가사로 또 바뀌었으면 늦은 이 갱신은 건너뜀 (새 줄을 옛 줄로 덮지 않게)
+        if (seq !== lyricAnimSeq) return;
         // 대기 중 전체화면으로 바뀌었다면 전체화면 방식으로 처리
         if (document.body.classList.contains('fullscreen-mode') && fullEls.every(Boolean)) {
             [prevEl, currentEl, nextEl].forEach(el => el.style.removeProperty('opacity'));
@@ -768,19 +774,103 @@ function updateLyrics(prev, current, next, prev2 = '', next2 = '') {
         if (lpCurrentEl) lpCurrentEl.textContent = plainLyric(current);
 
         fitBarLyric(currentEl, container);
-        if (container && currentEl && prevEl && nextEl) {
-            const containerCenter = container.offsetWidth / 2;
-            const currentHalf = currentEl.offsetWidth / 2;
-            const gap = 32;
-            prevEl.style.left = (containerCenter - currentHalf - gap - prevEl.offsetWidth) + 'px';
-            nextEl.style.left = (containerCenter + currentHalf + gap) + 'px';
-        }
+        placeBarSideLyrics(prevEl, currentEl, nextEl, container);
         [prevEl, currentEl, nextEl].forEach(el => {
             if (el) el.style.setProperty('opacity', '1', 'important');
         });
 
         if (lpCurrentEl) lpCurrentEl.style.opacity = '1';
     }, 250);
+}
+
+// 바 모드: 이전/다음 줄을 현재 줄 양옆에 배치
+function placeBarSideLyrics(prevEl, currentEl, nextEl, container) {
+    if (!container || !currentEl || !prevEl || !nextEl) return;
+    const containerCenter = container.offsetWidth / 2;
+    const currentHalf = currentEl.offsetWidth / 2;
+    const gap = 32;
+    prevEl.style.left = (containerCenter - currentHalf - gap - prevEl.offsetWidth) + 'px';
+    nextEl.style.left = (containerCenter + currentHalf + gap) + 'px';
+}
+
+// 바 모드 가사 가로 스크롤: 현재 줄 → 왼쪽(이전 줄 자리)으로 가며 작고 흐려지고, 다음 줄 → 가운데로 오며 커지고 진해짐
+//   맨 왼쪽 이전 줄은 왼쪽으로 밀려 사라지고, 새 다음 줄은 오른쪽에서 들어옴. 한 줄씩 넘어가는 경우가 아니면 false (기존 페이드)
+const BAR_SCROLL_MS = 560;
+function barSlotTransform(el, dx, scale) {
+    return el.id === 'current-lyric'
+        ? `translate(calc(-50% + ${dx.toFixed(1)}px), -50%) scale(${scale})`
+        : `translateX(${dx.toFixed(1)}px) translateY(-50%) scale(${scale})`;
+}
+function barLyricStep(els, labels, container, lpCurrentEl) {
+    if (!container || !els.every(Boolean) || document.hidden) return false;
+    const [prevEl, currentEl, nextEl] = els;
+    const texts = labels.map(plainLyric);
+    const old = els.map(el => el.textContent);
+    if (texts.every((t, i) => t === old[i])) return true; // 번역만 바뀜 등: 바 모드는 원문만이라 그대로
+    const fromIntro = old[1] === LYRIC_INTRO_MARK;
+    const isStep = !!old[1] && texts[1] === old[2] && (texts[0] === old[1] || fromIntro);
+    if (!isStep) return false;
+
+    lyricAnimSeq++;
+    els.forEach(el => {
+        el.getAnimations().forEach(a => { if (a !== el.__marquee) a.finish(); });
+        el.style.removeProperty('opacity');
+    });
+    const box = container.getBoundingClientRect();
+    const oldRects = els.map(el => el.getBoundingClientRect());
+    const oldStyles = els.map(el => { const st = getComputedStyle(el); return { size: parseFloat(st.fontSize), color: st.color, weight: st.fontWeight }; });
+
+    // 사라지는 줄(맨 왼쪽 이전 줄, 전주 ♪)의 복제본: 그 자리에서 왼쪽으로 밀리며 사라짐
+    const ghostOut = (i) => {
+        if (!old[i]) return;
+        const g = document.createElement('span');
+        g.textContent = old[i];
+        g.className = 'bar-lyric-ghost';
+        Object.assign(g.style, {
+            left: `${oldRects[i].left - box.left}px`, fontSize: `${oldStyles[i].size}px`,
+            fontWeight: oldStyles[i].weight, color: oldStyles[i].color,
+        });
+        container.appendChild(g);
+        const w = oldRects[i].width;
+        g.animate([{ transform: 'translateY(-50%)', opacity: 1 }, { transform: `translateX(${-Math.min(80, w * 0.5)}px) translateY(-50%)`, opacity: 0 }],
+            { duration: BAR_SCROLL_MS, easing: LYRIC_SCROLL_EASING }).onfinish = () => g.remove();
+    };
+    ghostOut(0);
+    if (fromIntro) ghostOut(1);
+
+    stopBarMarquee(currentEl);
+    els.forEach((el, i) => setLyricText(el, texts[i]));
+    if (lpCurrentEl) { lpCurrentEl.textContent = texts[1]; lpCurrentEl.style.opacity = '1'; }
+    fitBarLyric(currentEl, container, BAR_SCROLL_MS);
+    placeBarSideLyrics(prevEl, currentEl, nextEl, container);
+    const newRects = els.map(el => el.getBoundingClientRect());
+    const newStyles = els.map(el => { const st = getComputedStyle(el); return { size: parseFloat(st.fontSize), color: st.color }; });
+    const center = r => r.left + r.width / 2;
+
+    // 이전 줄 ← 옛 현재 줄, 현재 줄 ← 옛 다음 줄: 옛 자리의 위치·크기·색에서 출발
+    [[0, 1], [1, 2]].forEach(([to, from]) => {
+        if (to === 0 && fromIntro) {
+            if (texts[0]) els[0].animate([{ opacity: 0 }, { opacity: 1 }], { duration: BAR_SCROLL_MS, easing: 'ease-out' });
+            return;
+        }
+        const el = els[to];
+        const dx = center(oldRects[from]) - center(newRects[to]);
+        const scale = (oldStyles[from].size / newStyles[to].size).toFixed(3);
+        const end = to === 1 && el.__marqueeFrom ? el.__marqueeFrom : barSlotTransform(el, 0, 1);
+        el.animate([
+            { transform: barSlotTransform(el, dx, scale), color: oldStyles[from].color },
+            { transform: end, color: newStyles[to].color },
+        ], { duration: BAR_SCROLL_MS, easing: LYRIC_SCROLL_EASING });
+    });
+
+    // 새 다음 줄: 오른쪽에서 들어오며 나타남
+    if (texts[2]) {
+        nextEl.animate([
+            { transform: barSlotTransform(nextEl, Math.min(80, newRects[2].width * 0.5), 1), opacity: 0 },
+            { transform: barSlotTransform(nextEl, 0, 1), opacity: 1 },
+        ], { duration: BAR_SCROLL_MS, easing: LYRIC_SCROLL_EASING });
+    }
+    return true;
 }
 
 // 바 모드의 긴 가사: 가사 칸보다 조금 넘치면 글자를 살짝 줄여 한 줄에 맞추고(최대 BAR_LYRIC_SHRINK_MIN까지),
@@ -792,8 +882,9 @@ function stopBarMarquee(el) {
     if (!el) return;
     el.__marquee?.cancel();
     el.__marquee = null;
+    el.__marqueeFrom = null;
 }
-function fitBarLyric(el, container) {
+function fitBarLyric(el, container, startDelay = 0) {
     if (!el || !container) return;
     stopBarMarquee(el);
     el.style.removeProperty('font-size');
@@ -815,12 +906,13 @@ function fitBarLyric(el, container) {
     const lineMs = cur && nxt ? Math.max(2500, Math.min(12000, nxt.time - cur.time)) : 5000;
     const at = (dx) => `translate(calc(-50% + ${dx.toFixed(1)}px), -50%)`;
     // 앞부분을 잠깐 보여 준 뒤(20%) 끝까지 흘리고(85%) 끝부분에서 멈춤. 다음 줄로 넘어가기 전에 끝나 되돌아가지 않게 조금 길게
+    el.__marqueeFrom = at(shift);
     el.__marquee = el.animate([
         { transform: at(shift), offset: 0 },
         { transform: at(shift), offset: 0.2 },
         { transform: at(-shift), offset: 0.85 },
         { transform: at(-shift), offset: 1 },
-    ], { duration: lineMs * 1.15, easing: 'linear', fill: 'forwards' });
+    ], { duration: lineMs * 1.15, delay: startDelay, easing: 'linear', fill: 'forwards' });
     if (!isPlaying) el.__marquee.pause();
 }
 
