@@ -328,7 +328,7 @@ async function findMusicVideoIds(title, artist, excludeId) {
 // ─── 원곡 정보 추출 (커버 영상 제목 → 원곡 가수 / 원제) ─────────
 const JP_CHARS = /[ぁ-ゟァ-ヿ一-龥]/;
 const JP_SEGMENTS = /[ぁ-ゟァ-ヿ一-龥々〆ー・·]+/g;
-const NON_SONG_GROUP = /cover|커버|ver\.?|version|official|m\/?v|live|라이브|full|short|가사|lyrics|자막|^\s*(4k|8k|hd|fhd|uhd|hq|1080p|4k\s*60fps)\s*$/i;
+const NON_SONG_GROUP = /cover|커버|ver\.?|version|official|m\/?v|live|라이브|full|short|가사|lyrics|자막|\bedit\b|\bmovie\b|remix|acoustic|tv\s*size|remaster|^\s*(4k|8k|hd|fhd|uhd|hq|1080p|4k\s*60fps)\s*$/i;
 
 // 예) "물떼새[ヨルシカ - 千鳥] | 아라하시 타비 cover"        → 후보: 千鳥 / ヨルシカ
 //     "푸름과 여름 (Mrs. GREEN APPLE) / 텐코 시부키 cover"     → 가수: Mrs. GREEN APPLE (원제는 검색으로 확인)
@@ -505,13 +505,33 @@ const VANDALIZED_LYRIC_LINES = [
 ];
 const isVandalizedLyrics = (lyrics) => !!lyrics && VANDALIZED_LYRIC_LINES.some(line => lyrics.includes(line));
 
+// 싱크 가사의 마지막 줄 시각(초). 시각이 없으면 0
+function lastLyricSec(lyrics) {
+    let last = 0;
+    for (const m of (lyrics || '').matchAll(/\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*\S/g)) last = Math.max(last, Number(m[1]) * 60 + Number(m[2]));
+    return last;
+}
+
+// 한국어 가사를 로마자로 적은 버전인지 (한글 없이 "Naega neorang iraedo doelkka"처럼. 예: Angel Bite / TOMORROW X TOGETHER)
+//   국어 로마자 표기에 흔하고 영어에는 드문 단어 모양(eo·eu, 된소리, 조사·어미로 끝남)의 비율로 판단
+//   실제 가사로 잰 값: 로마자 한국어 약 0.29, 영어·스페인어·프랑스어 가사 0.04 이하
+function isRomanizedKorean(lyrics) {
+    const text = (lyrics || '').replace(/\[[^\]]*\]/g, ' ');
+    if (/[가-힣ぁ-ゟァ-ヿ一-龥]/.test(text)) return false;
+    const words = (text.toLowerCase().match(/[a-z']+/g) || []).filter(w => w.length >= 2);
+    if (words.length < 20) return false;
+    const RR = /eo|eu|kk|tt(?![aeiouy]*$)|pp(?=[aeiou])|jj|^(nae|neo|geu|jeo|uri|mwo|eotteo|wae|naega|neoui|naneun|nan)$|(neun|eun|reul|eul|ege|eseo|hae|haeyo|jiman|ndeyo|seumnida|haji|hago|ige|geol|nikka|kka|deul)$/;
+    return words.filter(w => RR.test(w)).length / words.length >= 0.15;
+}
+
 // lrclib은 과부하(503 ServerOverloaded)나 요청 제한(429)이 수시로 발생하므로 간격을 늘려가며 최대 3번 재시도
 const LRCLIB_RETRY_DELAYS = [1000, 2000, 4000];
 async function searchLrclib(params) {
     for (let attempt = 0; ; attempt++) {
         try {
             const { data } = await axios.get('https://lrclib.net/api/search', { params, timeout: 5000 });
-            return (data || []).filter(r => !isVandalizedLyrics(r.syncedLyrics));
+            // 훼손된 가사, 한국어를 로마자로 적은 가사는 후보에서 뺌
+            return (data || []).filter(r => !isVandalizedLyrics(r.syncedLyrics) && !isRomanizedKorean(r.syncedLyrics));
         } catch (e) {
             const status = e.response?.status;
             if (attempt < LRCLIB_RETRY_DELAYS.length && (status === 503 || status === 429)) {
@@ -554,17 +574,30 @@ const CREDIT_LINE = /^(作词|作詞|作曲|编曲|編曲|制作人|製作|制�
 // 한자로 된 짧은 항목명 + 콜론 (예: "混音/母带：LL", "和声编写：…") — 일본어 가사는 가나가 섞이므로 해당 없음
 const CREDIT_LINE_ZH = /^[一-龥\s/&·、]{1,10}[:：]/;
 
+// 가사 앞에 몰려 있는 영문 제작 정보 "역할：이름" (예: QQ의 K-pop 곡 "Produced by：…", "Recording Engineer：…", "Mix Engineer：…")
+//   가사 중간의 "Chorus:" 같은 줄과 구분하려고, 가사가 시작되기 전 앞부분에서만 뺌
+const CREDIT_LINE_EN = /^[A-Za-z][A-Za-z .&'\/-]{1,40}[:：]/;
+
 // 제작 정보 줄과 맨 앞의 "곡명 - 가수" 줄(예: QQ "[00:00.23]ライラック - Mrs. GREEN APPLE")을 빼고 정리
 function cleanProviderLyrics(lrc, trackName, artistName) {
     const nTitle = normalize(trackName), nArtist = normalize(artistName);
+    let beforeLyrics = true; // 아직 가사 첫 줄이 나오기 전 (앞부분의 제작 정보 구간)
+    let prevCredit = false;
     return lrc.split('\n').filter(line => {
         const text = line.replace(/\[[^\]]*\]/g, '').trim();
         if (!text) return true;
-        if (CREDIT_LINE.test(text) || CREDIT_LINE_ZH.test(text)) return false;
+        if (CREDIT_LINE.test(text) || CREDIT_LINE_ZH.test(text)) { prevCredit = true; return false; }
+        if (beforeLyrics) {
+            // 앞부분의 영문 "역할：이름" 줄과, 바로 앞 제작 정보 줄에서 이어지는 "(이름/이름/…)" 줄
+            if (CREDIT_LINE_EN.test(text) || (prevCredit && /^[(（].*\//.test(text))) { prevCredit = true; return false; }
+        }
+        prevCredit = false;
         const n = normalize(text);
         if (nTitle && nArtist && n.includes(nTitle) && n.includes(nArtist)) return false;
         // 맨 앞의 "곡명 - 원작자" 줄 (예: "サクラキミワタシ - tuki.")
-        return !(nTitle && n.startsWith(nTitle) && /\s[-–]\s/.test(text));
+        if (nTitle && n.startsWith(nTitle) && /\s[-–]\s/.test(text)) return false;
+        beforeLyrics = false;
+        return true;
     }).join('\n');
 }
 
@@ -583,7 +616,7 @@ async function searchExtraProvider({ provider }, queries, accept, byDuration, ex
             if (!track?.synced) continue;
             const lyrics = cleanProviderLyrics(track.synced, c.name, c.artist);
             if (lyrics.split('\n').filter(l => LRC_TIMED_LINE.test(l)).length < 3) continue; // 싱크 줄이 거의 없으면 제외
-            if (isVandalizedLyrics(lyrics)) continue;
+            if (isVandalizedLyrics(lyrics) || isRomanizedKorean(lyrics)) continue;
             if (expectLang && !lyricsLangIs(lyrics, expectLang)) continue;
             if (verifyLyrics && !verifyLyrics(c, lyrics)) continue;
             return { lyrics, match: c };
@@ -772,7 +805,10 @@ app.get('/lyrics', async (req, res) => {
     //   제목에 원곡 가수도 없으면 가수 대신 곡 길이로 확인 (커버는 보통 원곡과 길이가 비슷함)
     // 곡 길이: 재생 중인 곡이면 플레이어 정보, 다음 곡을 미리 찾을 때는 위젯이 알려준 길이(초)
     const playingSec = playerState.videoId === videoId && playerState.duration ? playerState.duration / 1000 : (Number(req.query.duration) || 0);
-    const durationClose = (r) => !playingSec || !r.duration || Math.abs(r.duration - playingSec) <= 15;
+    // 가사 마지막 줄이 곡 길이를 넘으면 다른 버전의 가사 (예: Grand Escape (Movie Edit) 188초에
+    //   정규 버전(5분 39초) 가사가 곡 길이만 188초로 잘못 등록돼 붙던 문제. 마지막 줄이 5:14)
+    const lyricsFitPlaying = (lyrics) => !playingSec || !lyrics || lastLyricSec(lyrics) <= playingSec + 5;
+    const durationClose = (r) => (!playingSec || !r.duration || Math.abs(r.duration - playingSec) <= 15) && lyricsFitPlaying(r.syncedLyrics);
     // 표기 문자 비교에 쓸 가수: 곡명으로 쓰인 후보(예: "(星座になれたら : 결속 밴드)"의 星座になれたら)는 제외하고,
     //   커버곡이면 커버 가수(유튜브 뮤직 가수)도 제외 → 원곡 가수만 남김
     // 영문 곡명 옆의 한글은 곡명의 한국어 표기일 가능성이 큼 (예: "phony [포니 / ツミキ]"의 포니 → 원곡 가수는 ツミキ)
@@ -842,7 +878,8 @@ app.get('/lyrics', async (req, res) => {
                 console.log(`[가사 검색] 📜 lrclib 가사 사용 (${bestMatch.trackName} / ${bestMatch.artistName})`);
                 return res.json({ lyrics: bestMatch.syncedLyrics, source: 'lrclib' });
             }
-            if (!lengthMismatch) lengthMismatch = findBestLyrics(candidates, expectLang, params.track_name);
+            // 길이가 다른 결과도 가사가 곡 안에 들어와야 함 (가사가 곡보다 길면 다른 버전)
+            if (!lengthMismatch) lengthMismatch = findBestLyrics(candidates.filter(r => lyricsFitPlaying(r.syncedLyrics)), expectLang, params.track_name);
             if (!otherLangMatch && expectLang === 'ko') otherLangMatch = findBestLyrics(candidates.filter(durationClose), null, params.track_name);
             if (!fallbackMatch) fallbackMatch = findBestLyrics(results.filter(isSafeFallback).sort(byDuration), expectLang, params.track_name);
         } catch (e) {
@@ -854,7 +891,12 @@ app.get('/lyrics', async (req, res) => {
     // [2순위] 추가 가사 제공처: Spotify(Musixmatch) → Apple Music → NetEase → QQ Music → KuGou
     //   모두 동시에 검색하고, 찾은 것 중 우선순위가 가장 높은 제공처의 가사를 사용
     {
+        // 제목의 버전 표시 (예: "Grand Escape (Movie Edit)"의 Movie Edit). 같은 곡의 다른 버전은 길이·가사가 달라 그 버전 가사가 필요
+        const VERSION_TAG = /\b(movie\s*edit|radio\s*edit|edit|tv\s*size|remix|acoustic|remaster(ed)?)\b/i;
+        const bracketGroups = (t) => [...String(t).matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => m[1].trim());
+        const versionTag = bracketGroups(title).find(g => VERSION_TAG.test(g)) || '';
         const extraQueries = [...new Set([
+            versionTag ? `${cleanTitle} ${versionTag} ${cleanArtist}`.trim() : null, // 버전 표시까지 넣어 검색
             original.tracks[0] ? `${original.tracks[0]} ${realOriginalArtists[0] || ''}`.trim() : null, // 커버곡: 일본어 원제 + 원곡 가수
             // 제목 괄호 안의 원곡 가수 (예: "BE SOMEBODY (육성재) / 아라하시 타비 Cover" → "BE SOMEBODY 육성재")
             realOriginalArtists[0] ? `${cleanTitle} ${realOriginalArtists[0]}` : null,
@@ -880,6 +922,14 @@ app.get('/lyrics', async (req, res) => {
             // 가나 곡명이면 영문 곡명과 발음까지 비슷해야 함 (예: A Posteriori에 같은 가수·비슷한 길이의 ダンスホール 가사가 붙던 문제)
             const soundsSame = kanaTitleSoundsLike(r.trackName, [cleanTitle, ...original.titles, englishTitle || '']);
             if (artistMatches(r) && (titleOk || (sameLength && otherScript && soundsSame))) return true;
+            // 버전 곡(예: グランドエスケープ (Movie edit) / 三浦透子): 가수 칸이 피처링 가수라 가수가 맞지 않아도,
+            //   버전 표시가 같고 길이가 거의 같으며 곡명이 같은 말(가나면 발음 비교)이면 같은 곡으로 봄
+            if (versionTag && sameLength && bracketGroups(r.trackName).some(g => normalize(g).replace(/\.$/, '') === normalize(versionTag))) {
+                const base = r.trackName.replace(/[\[(（【][^\])）】]*[\])）】]/g, '').trim();
+                const baseOk = [cleanTitle, englishTitle || ''].some(t => t && normalize(t) === normalize(base))
+                    || (KANA_ONLY.test(base) && kanaTitleSoundsLike(base, [cleanTitle, englishTitle || '']));
+                if (baseOk) { r.unverifiedArtist = true; return true; }
+            }
             // 가수를 확인하지 못한 결과는 곡 길이로라도 확인돼야 함 (QQ Music 등은 길이 정보가 없어
             // 길이 검사가 그냥 통과됨 → 같은 제목의 다른 사람 커버가 붙음. 예: Alice in 冷凍庫 / めありー)
             if (!r.duration || !isSafeFallback(r)) return false;
@@ -888,6 +938,7 @@ app.get('/lyrics', async (req, res) => {
         };
         // 가수를 확인하지 못한 결과: 원곡 가수 이름이 한글/일본어면 가사에도 그 문자가 있어야 함 (isSafeFallback과 같은 기준)
         const verifyExtraLyrics = (c, lyrics) => {
+            if (!lyricsFitPlaying(lyrics)) return false;
             return !c.unverifiedArtist || lyricsMatchOriginalArtistScript(lyrics);
         };
         const extraExpect = (original.tracks.length > 0 || /[ぁ-ゟァ-ヿ]/.test(cleanTitle)) ? 'ja' : (koreanTitle ? 'ko' : null);
