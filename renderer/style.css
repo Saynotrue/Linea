@@ -1153,8 +1153,30 @@ body.fullscreen-mode #btn-translate {
 }
 
 /* 번역 중: 버튼이 천천히 깜빡임 */
-body.fullscreen-mode #btn-translate.loading {
+body.fullscreen-mode #btn-translate.loading,
+body.fullscreen-mode #btn-translate.ai-working {
     animation: translate-pulse 1.2s ease-in-out infinite;
+}
+
+/* Gemini 번역(AI)으로 바뀐 곡: 아이콘은 그대로 두고 "가"의 ㅏ 아랫부분을 지운 뒤 그 자리에 "AI"를 겹쳐 표시
+   (지우는 부분·글씨는 app.js의 아이콘 SVG 안에 있음: .tr-ai-cut / .tr-ai-label) */
+#btn-translate .tr-ai-cut {
+    opacity: 0;
+    transition: opacity 0.25s ease;
+}
+
+#btn-translate .tr-ai-label {
+    opacity: 0;
+    transform: scale(0.5);
+    transform-box: fill-box;
+    transform-origin: center;
+    transition: opacity 0.25s ease, transform 0.3s cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+#btn-translate.ai .tr-ai-cut,
+#btn-translate.ai .tr-ai-label {
+    opacity: 1;
+    transform: none;
 }
 
 @keyframes translate-pulse {
@@ -1714,7 +1736,7 @@ body.fullscreen-mode.idle #art-video-shield {
     cursor: none;
 }
 
-/* 설정 창: Azure 번역 이번 달 사용량 (막대 + 글자) */
+/* 설정 창: Gemini 번역 오늘 사용량 */
 .translate-usage {
     display: flex;
     flex-direction: column;

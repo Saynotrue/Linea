@@ -728,6 +728,7 @@ function updateLyricEdgeMask(container, els) {
 }
 
 function updateLyrics(prev, current, next, prev2 = '', next2 = '') {
+    updateTranslateBadge(); // 곡이 바뀌면 AI 표시도 그 곡 기준으로
     const prevEl = document.getElementById('prev-lyric');
     const currentEl = document.getElementById('current-lyric');
     const nextEl = document.getElementById('next-lyric');
@@ -1047,7 +1048,13 @@ async function requestTranslation() {
         if (res.translations) {
             lyrics.translationDone = true;
             res.translations.forEach((tr, i) => { if (lyrics[i] && tr) lyrics[i].tr = tr; });
+            if (res.engine === 'gemini') lyrics.aiTranslated = true; // 저장된 Gemini 번역
             lastLyricIdx = -1; // 번역이 붙은 줄로 바로 다시 그림
+            updateTranslateBadge();
+            if (res.refine) refineTranslation(lyrics);
+        } else if (res.refine) {
+            // 구글 번역이 실패해도 Gemini 번역은 받아 봄
+            refineTranslation(lyrics);
         } else if (res.skip) {
             lyrics.translationDone = true;
             showToast('한국어 가사라 번역하지 않아요', 1800);
@@ -1065,16 +1072,56 @@ async function requestTranslation() {
 }
 
 
+// Gemini 번역: 빠른 번역을 붙인 뒤 곡 전체 문맥을 이해한 번역을 받아 오면 바꿔 끼움 (번역 줄이 제자리에서 부드럽게 바뀜)
+//   실패하거나 무료 한도를 넘으면 빠른 번역을 그대로 둠
+const fetchRefinedTranslation = (lines, title, artist, prefetch = false) => fetch('http://127.0.0.1:8888/translate-refine', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lines, title, artist, prefetch }),
+}).then(r => r.json());
+// 지금 곡 번역이 Gemini 번역(AI)이면 번역 버튼 "가" 아래에 AI 표시, Gemini가 번역 중이면 버튼이 밝아졌다 어두워졌다 함
+function updateTranslateBadge() {
+    const btn = document.getElementById('btn-translate'); // 앱 시작 직후(위 상수가 준비되기 전)에도 불릴 수 있어 직접 찾음
+    const lyrics = currentLyrics || [];
+    btn?.classList.toggle('ai', !!(appConfig.showTranslation && lyrics.aiTranslated));
+    btn?.classList.toggle('ai-working', !!(appConfig.showTranslation && lyrics.refining && !lyrics.aiTranslated));
+}
+async function refineTranslation(lyrics) {
+    if (lyrics.refining || lyrics.aiTranslated) return;
+    lyrics.refining = true;
+    updateTranslateBadge();
+    try {
+        const res = await fetchRefinedTranslation(lyrics.map(l => l.text), lastTitle, lastArtist);
+        // Gemini가 바빠서(503) 못 받았으면 1분 뒤 한 번 더 (그동안은 빠른 번역)
+        if (res.error === 'busy' && !lyrics.refineRetried) {
+            lyrics.refineRetried = true;
+            setTimeout(() => { if (currentLyrics === lyrics && appConfig.showTranslation) refineTranslation(lyrics); }, 60000);
+            return;
+        }
+        if (currentLyrics !== lyrics || !res.translations) return;
+        res.translations.forEach((tr, i) => { if (!lyrics[i]) return; if (tr) lyrics[i].tr = tr; else delete lyrics[i].tr; });
+        lyrics.aiTranslated = true;
+        lyrics.translationDone = true;
+        lastLyricIdx = -1;
+    } catch (e) { /* 빠른 번역을 그대로 둠 */ }
+    finally { lyrics.refining = false; updateTranslateBadge(); }
+}
+
 if (btnTranslate) {
-    // 글자 번역 아이콘 (文 → 가)
+    // 글자 번역 아이콘 (文 → 가). Gemini 번역(AI)으로 바뀌면 "가"의 ㅏ 아래쪽에 "AI"를 겹쳐 씀
+    //   AI 글자 모양을 따라 둘레만큼 "가"의 획을 지워(마스크) AI가 가 앞에서 뒤를 가리는 것처럼 보이게 함
     btnTranslate.innerHTML = `<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <defs><mask id="tr-ai-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">
+            <rect width="24" height="24" fill="#fff"/><text class="tr-ai-cut" x="16.2" y="22.2" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="6.4" font-weight="800" letter-spacing="-0.3" fill="#000" stroke="#000" stroke-width="1.8" stroke-linejoin="round">AI</text>
+        </mask></defs>
         <path d="M3 5h8M7 3v2M9.5 5c-.7 3.2-2.8 5.9-5.5 7.5M5.5 8.5c1 1.7 2.6 3.1 4.5 4"/>
-        <path d="M13 12.5h3.6c0 2.4-1 4.2-3.3 5.5M19.5 11.5v9M19.5 15.6h2"/>
+        <path mask="url(#tr-ai-mask)" d="M13 12.5h3.6c0 2.4-1 4.2-3.3 5.5M19.5 11.5v9M19.5 15.6h2"/>
+        <text class="tr-ai-label" x="16.2" y="22.2" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="6.4" font-weight="800" letter-spacing="-0.3" fill="currentColor" stroke="none">AI</text>
     </svg>`;
     btnTranslate.addEventListener('click', () => {
         appConfig.showTranslation = !appConfig.showTranslation;
         saveSettings();
         lastLyricIdx = -1; // 번역 줄을 붙이거나 떼고 다시 그림
+        updateTranslateBadge();
         requestTranslation();
     });
 }
@@ -1096,7 +1143,9 @@ async function prefetchNextTrack(next) {
         if (parsed.embeddedTranslation || parsed.koreanLyrics) return; // 가사에 번역이 들어 있거나 한국어 가사인 곡
         const lines = parsed.map(l => l.text);
         if (!lines.length) return;
-        await fetchTranslation(lines, next.title, next.artist, true);
+        const tr = await fetchTranslation(lines, next.title, next.artist, true);
+        // Gemini 키가 있으면 다음 곡의 Gemini 번역까지 미리 받아 둠 (곡이 시작되면 바로 Gemini 번역)
+        if (tr?.refine) await fetchRefinedTranslation(lines, next.title, next.artist, true);
     } catch (e) { /* 미리 준비 실패는 무시 (곡이 시작되면 평소처럼 찾음) */ }
 }
 
@@ -2260,67 +2309,8 @@ function disableAutoFade() {
 }
 
 
-// 설정 창: Azure Translator 키·지역 (가사 번역) — 메인 프로세스가 이 컴퓨터에만 암호화해 저장. 있으면 구글 번역 대신 Azure
-function showAzureKeyStatus(status) {
-    const el = document.getElementById('azure-key-status');
-    if (!el) return;
-    el.textContent = !status.set ? '미설정'
-        : `${status.source === 'env' ? '환경 변수' : '사용 중'} · ${status.masked}${status.region ? ` · ${status.region}` : ''}`;
-    el.classList.toggle('set', !!status.set);
-    const region = document.getElementById('azure-region-input');
-    if (region && status.set && document.activeElement !== region) region.value = status.region || '';
-}
-ipcRenderer.invoke('get-azure-key-status').then(showAzureKeyStatus).catch(() => { });
-
-// Azure 이번 달 사용량: 설정 창을 열 때와 키를 저장했을 때 받아 옴 (무료는 매월 200만 자)
-//   Azure는 키로 사용량을 알려 주지 않아 이 앱이 보낸 글자 수를 셈. check: 키를 저장했을 때 키·지역이 맞는지 확인
-async function refreshAzureUsage(check = false) {
-    const el = document.getElementById('azure-usage');
-    if (!el) return;
-    let u;
-    try { u = await fetch(`http://127.0.0.1:8888/azure-usage${check ? '?check=1' : ''}`).then(r => r.json()); } catch (e) { u = { set: false }; }
-    el.hidden = !u.set;
-    el.classList.remove('warn');
-    if (!u.set) return;
-    if (u.error) {
-        el.textContent = u.error === 'auth' ? '키 또는 지역이 맞지 않아요 · 구글 번역을 쓰는 중'
-            : u.error === 'quota' ? '이번 달 무료 한도를 다 썼어요 · 다음 달까지 구글 번역을 써요'
-                : '번역 서버에 연결하지 못했어요';
-        el.classList.add('warn');
-        return;
-    }
-    const ratio = u.limit ? Math.min(1, u.count / u.limit) : 0;
-    const fmt = (n) => n.toLocaleString('ko-KR');
-    el.replaceChildren();
-    const text = document.createElement('div');
-    // 남은 곡 수: 이번 달 번역한 곡의 평균 글자 수로 계산 (3곡 미만이면 한 곡 1,000자로 어림)
-    const perSong = u.perSong || 1000;
-    text.textContent = `이번 달 약 ${fmt(u.count)} / ${fmt(u.limit)}자 · 남은 약 ${fmt(Math.floor(Math.max(0, u.limit - u.count) / perSong))}곡`
-        + (u.measured ? ` (한 곡 평균 ${fmt(perSong)}자)` : '');
-    const bar = document.createElement('div');
-    bar.className = 'usage-bar';
-    const fill = document.createElement('div');
-    fill.className = 'usage-fill';
-    fill.style.width = `${(ratio * 100).toFixed(1)}%`;
-    bar.appendChild(fill);
-    el.append(text, bar);
-    el.classList.toggle('warn', ratio >= 0.9);
-}
-refreshAzureUsage();
-
-async function saveAzureKey(key) {
-    const input = document.getElementById('azure-key-input');
-    const region = document.getElementById('azure-region-input');
-    const status = await ipcRenderer.invoke('set-azure-key', { key, region: key ? region?.value : '' });
-    showAzureKeyStatus(status);
-    if (status.error === 'format') return showToast('Azure 키를 그대로 붙여 넣어 주세요', 2200);
-    if (status.error === 'region') return showToast('지역은 koreacentral처럼 영문으로 적어 주세요', 2400);
-    if (status.error) return showToast('키를 저장하지 못했어요', 2200);
-    if (input) input.value = ''; // 입력한 키는 화면에 남기지 않음
-    if (!key && region) region.value = '';
-    showToast(key ? 'Azure 번역 키를 저장했어요' : 'Azure 번역 키를 삭제했어요', 1800);
-    refreshAzureUsage(!!key);
-    // 번역을 켜 둔 곡이면 새 엔진으로 바로 다시 번역
+// 번역을 켜 둔 곡이면 새 엔진으로 바로 다시 번역
+function retranslateCurrent() {
     const lyrics = currentLyrics;
     if (appConfig.showTranslation && lyrics.length && lyrics.translationDone && !lyrics.embeddedTranslation && !lyrics.koreanLyrics) {
         lyrics.forEach(l => { delete l.tr; });
@@ -2329,18 +2319,55 @@ async function saveAzureKey(key) {
         requestTranslation();
     }
 }
-document.getElementById('azure-key-save')?.addEventListener('click', () => {
-    const value = document.getElementById('azure-key-input')?.value.trim();
-    if (value) saveAzureKey(value);
+
+// 설정 창: Gemini API 키 (가사 번역을 곡 전체를 이해한 번역으로 바꿔 끼움) — 메인 프로세스가 이 컴퓨터에만 암호화해 저장
+function showGeminiKeyStatus(status) {
+    const el = document.getElementById('gemini-key-status');
+    if (!el) return;
+    el.textContent = !status.set ? '미설정' : `${status.source === 'env' ? '환경 변수' : '사용 중'} · ${status.masked}`;
+    el.classList.toggle('set', !!status.set);
+}
+ipcRenderer.invoke('get-gemini-key-status').then(showGeminiKeyStatus).catch(() => { });
+async function refreshGeminiStatus(check = false) {
+    const el = document.getElementById('gemini-usage');
+    if (!el) return;
+    let u;
+    try { u = await fetch(`http://127.0.0.1:8888/gemini-status${check ? '?check=1' : ''}`).then(r => r.json()); } catch (e) { u = { set: false }; }
+    el.hidden = !u.set;
+    el.classList.toggle('warn', !!u.error);
+    if (!u.set) return;
+    const fmt = (n) => (n || 0).toLocaleString('ko-KR');
+    const lines = [];
+    if (u.error === 'auth') lines.push('키가 맞지 않아요 · 구글 번역만 쓰는 중');
+    else if (u.error === 'quota') lines.push('오늘 무료 한도를 다 썼어요 · 내일(오후 4~5시)까지 구글 번역만 써요');
+    else if (u.error) lines.push('Gemini에 연결하지 못했어요 · 구글 번역만 쓰는 중');
+    // 오늘(태평양 시간 기준, 한국 시간 오후 4~5시에 초기화) 사용량. 남은 한도는 Google이 알려 주지 않아 AI Studio에서 확인
+    lines.push(`오늘 번역한 곡 ${fmt(u.songs)}곡 · 토큰 입력 ${fmt(u.input)} / 출력 ${fmt(u.output)}`);
+    lines.push('요청 수 ' + (u.models || []).map(m => `${m.id.replace('gemini-', '')} ${fmt(m.requests)}회${m.limited ? '(한도)' : ''}`).join(' · '));
+    el.replaceChildren(...lines.map(t => { const d = document.createElement('div'); d.textContent = t; return d; }));
+}
+refreshGeminiStatus();
+async function saveGeminiKey(key) {
+    const input = document.getElementById('gemini-key-input');
+    const status = await ipcRenderer.invoke('set-gemini-key', { key });
+    showGeminiKeyStatus(status);
+    if (status.error === 'format') return showToast('Gemini API 키를 그대로 붙여 넣어 주세요', 2200);
+    if (status.error) return showToast('키를 저장하지 못했어요', 2200);
+    if (input) input.value = ''; // 입력한 키는 화면에 남기지 않음
+    showToast(key ? 'Gemini 번역 키를 저장했어요' : 'Gemini 번역 키를 삭제했어요', 1800);
+    await refreshGeminiStatus(!!key); // 키 확인을 마친 뒤 다시 번역
+    if (key) retranslateCurrent();
+}
+document.getElementById('gemini-key-save')?.addEventListener('click', () => {
+    const value = document.getElementById('gemini-key-input')?.value.trim();
+    if (value) saveGeminiKey(value);
     else showToast('키를 먼저 붙여 넣어 주세요', 1800);
 });
-for (const id of ['azure-key-input', 'azure-region-input']) {
-    document.getElementById(id)?.addEventListener('keydown', (e) => {
-        const value = document.getElementById('azure-key-input')?.value.trim();
-        if (e.key === 'Enter' && value) saveAzureKey(value);
-    });
-}
-document.getElementById('azure-key-clear')?.addEventListener('click', () => saveAzureKey(''));
+document.getElementById('gemini-key-input')?.addEventListener('keydown', (e) => {
+    const value = e.target.value.trim();
+    if (e.key === 'Enter' && value) saveGeminiKey(value);
+});
+document.getElementById('gemini-key-clear')?.addEventListener('click', () => saveGeminiKey(''));
 
 document.getElementById('opacity-slider')?.addEventListener('input', (e) => {
     appConfig.opacity = parseFloat(e.target.value);
@@ -2410,7 +2437,7 @@ ipcRenderer.on('open-settings', (event, opts) => {
     modal.classList.remove('closing');
     modal.classList.add('show');
     wakeFromIdle(); // 숨겨진 커서를 다시 보이게
-    refreshAzureUsage();
+    refreshGeminiStatus();
 });
 
 ipcRenderer.on('show-widget-after-settings', () => document.body.classList.remove('settings-open'));

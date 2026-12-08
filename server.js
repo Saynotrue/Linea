@@ -1105,8 +1105,9 @@ async function googleTranslateLines(lines) {
 
 // ─── 번역한 곡 저장 (앱을 다시 켜도 그대로) ─────────────────
 // 한 번 번역한 곡은 이 컴퓨터의 앱 데이터 폴더(translations.json)에 저장해 두고, 같은 가사면 다시 번역하지 않고 바로 씀
-//   (Azure 무료 한도를 아끼고 기다림이 없음). 가사 내용이 같으면 같은 곡으로 봄
-//   엔진별로 따로 저장: Azure 번역이 있으면 그것을 먼저 쓰고, 구글 번역은 Azure 키가 없을 때만 씀
+//   (Gemini 무료 한도를 아끼고 기다림이 없음). 가사 내용이 같으면 같은 곡으로 봄
+//   엔진별로 따로 저장: Gemini 번역이 있으면 그것을, 없으면 구글 번역을 씀
+//   (예전 버전에서 Azure로 번역해 저장한 곡('azure:')은 구글 번역 대신 빠른 번역으로 씀)
 //   최대 TRANSLATION_STORE_MAX곡. 넘치면 가장 오래 안 쓴 곡부터 지움
 const fs = require('fs');
 const path = require('path');
@@ -1140,9 +1141,10 @@ function writeTranslationStore() {
     } catch (e) { console.log(`[가사 번역] 번역 저장 실패: ${e.message}`); }
 }
 const lyricsHash = (text) => crypto.createHash('sha1').update(text).digest('hex');
-function getStoredTranslation(text, hasAzureKey) {
+// 빠른 번역(구글, 또는 예전에 저장한 Azure 번역)
+function getStoredTranslation(text) {
     const h = lyricsHash(text);
-    for (const engine of hasAzureKey ? ['azure'] : ['azure', 'google']) {
+    for (const engine of ['azure', 'google']) {
         const item = translationStore.get(`${engine}:${h}`);
         if (item) { item.usedAt = Date.now(); saveTranslationStore(); return { translations: item.translations, engine }; }
     }
@@ -1153,98 +1155,215 @@ function storeTranslation(text, engine, translations, title, artist) {
     saveTranslationStore();
 }
 
-// ─── Azure 번역 (키가 있으면 구글 번역 대신) ─────────────────
-// 무료(F0) 요금제는 매월 200만 자 (가사 한 곡 약 1,500~2,500자). 한 번 번역한 곡은 위에서 저장해 두므로 다시 세지 않음
-//   문맥: 곡 가사 전체를 줄바꿈으로 이은 글 하나로 보내, 앞뒤 줄을 보고 번역하게 함 (말투·대명사·반복구가 곡 안에서 맞음)
-//     돌아온 번역을 줄바꿈으로 다시 나눔. 줄 수가 어긋나면(두 줄을 한 줄로 합치는 등) 줄마다 따로 번역해 다시 받음
-//   키: 설정 창에 저장한 키 > 실행 시 환경 변수 > 셸 설정(~/.zshrc)의 AZURE_TRANSLATOR_KEY / AZURE_TRANSLATOR_REGION
-//     지역(region)은 Azure에서 번역 리소스를 만들 때 고른 곳 (예: koreacentral). 전역(global) 리소스면 비워 둠
-//   실패하면(401 키·지역 오류, 403 이번 달 한도 초과, 429 요청 많음 등) 구글 번역으로
-//   Azure는 키로 사용량을 알려 주지 않아, 이 앱이 보낸 글자 수를 달마다 세어 설정 창에 보여 줌 (azure-usage.json)
 const { execFile } = require('child_process');
-const AZURE_ENDPOINT = 'https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=ko';
-const AZURE_FREE_LIMIT = 2000000;
-const AZURE_KEY_RE = /^[0-9A-Za-z]{32,100}$/;
-const AZURE_REGION_RE = /^[a-z0-9]{2,40}$/;
-let azureShellPromise = null;
-function getAzureCreds() {
-    const key = process.env.AZURE_TRANSLATOR_KEY || '';
-    if (key) return Promise.resolve({ key, region: process.env.AZURE_TRANSLATOR_REGION || '' });
-    if (!azureShellPromise) {
-        azureShellPromise = new Promise(resolve => {
-            if (process.platform === 'win32') return resolve(null);
-            execFile(process.env.SHELL || '/bin/zsh', ['-ic', 'printf "%s\\n%s\\n" "$AZURE_TRANSLATOR_KEY" "$AZURE_TRANSLATOR_REGION"'], { timeout: 5000 }, (err, stdout) => {
-                const [k = '', r = ''] = String(stdout || '').trim().split('\n').slice(-2).map(s => s.trim());
-                resolve(AZURE_KEY_RE.test(k) ? { key: k, region: AZURE_REGION_RE.test(r) ? r : '' } : null);
+
+// ─── Gemini 번역 (무료 등급 키가 있으면, 구글 번역을 먼저 보여 준 뒤 곡 전체 문맥을 이해한 번역으로 바꿔 끼움) ───
+// 기계번역(구글 등)은 「せーの」(하나 둘 셋 하는 구령)를 "세노", キャッチボール를 "캡처"로 옮기는 등 가사 속 구령·비유를 자주 틀림
+//   LLM은 곡 전체를 읽고 뜻을 옮기므로 이런 오류가 적음. 대신 몇 초 걸리므로 화면에는 빠른 번역을 먼저 붙이고,
+//   renderer가 /translate-refine으로 다시 요청해 Gemini 번역이 오면 바꿔 끼우고 저장 (다음부터는 바로 Gemini 번역)
+//   무료 등급: 분당·하루 요청 수 제한이 있음 (한도는 Google AI Studio에서 확인). 넘으면(429) 가벼운 모델로, 그것도 막히면 잠시 쉼
+//   키: 설정 창에 저장한 키 > 실행 시 환경 변수 > 셸 설정(~/.zshrc)의 GEMINI_API_KEY
+const GEMINI_ENDPOINT = (model) => `https://generativelanguage.googleapis.com/v1beta/models/${model}`;
+const GEMINI_MODELS = [
+    { id: 'gemini-3.8-flash', thinking: 'LOW' },       // 무료 등급 Flash 중 가장 똑똑한 모델 (thinking은 낮게: 번역이라 깊게 생각할 필요 없고 빨라짐)
+    { id: 'gemini-3.5-flash-lite', thinking: 'MINIMAL' }, // 위 모델 한도를 다 쓰면 (무료, 더 가볍고 빠름)
+];
+const GEMINI_KEY_RE = /^[0-9A-Za-z_\-.]{20,300}$/; // 새 키(인증 키)는 AQ.로, 예전 키는 AIza로 시작
+let geminiShellPromise = null;
+function getGeminiKey() {
+    const key = process.env.GEMINI_API_KEY || '';
+    if (key) return Promise.resolve(key);
+    if (!geminiShellPromise) {
+        geminiShellPromise = new Promise(resolve => {
+            if (process.platform === 'win32') return resolve('');
+            execFile(process.env.SHELL || '/bin/zsh', ['-ic', 'printf "%s\\n" "$GEMINI_API_KEY"'], { timeout: 5000 }, (err, stdout) => {
+                const k = String(stdout || '').trim().split('\n').pop()?.trim() || '';
+                resolve(GEMINI_KEY_RE.test(k) ? k : '');
             });
         });
     }
-    return azureShellPromise;
+    return geminiShellPromise;
 }
+const geminiCooldownUntil = new Map(); // 모델 → 이 시각까지 요청하지 않음 (429)
+let geminiLastError = null; // 'auth' | 'quota' | null — 설정 창 안내용
+let geminiBadKey = ''; // 맞지 않는 것으로 확인된 키 (키를 바꾸기 전까지 다시 보내지 않음)
+// 사용량 (설정 창): Gemini는 키로 남은 한도를 알려 주지 않아 이 앱이 보낸 요청을 셈 (Google 기준 하루 = 태평양 시간)
+//   requests: 모델별 요청 수 (실패한 요청도 한도에 들어가므로 셈), songs: 번역한 곡 수, input/output: 토큰
+const geminiUsageFile = path.join(path.dirname(translationStoreFile), 'gemini-usage.json');
+const geminiDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
+let geminiUsage = { day: geminiDay(), requests: {}, songs: 0, input: 0, output: 0 };
+try { geminiUsage = { ...geminiUsage, ...JSON.parse(fs.readFileSync(geminiUsageFile, 'utf8')) }; } catch (e) { }
+function currentGeminiUsage() {
+    if (geminiUsage.day !== geminiDay()) geminiUsage = { day: geminiDay(), requests: {}, songs: 0, input: 0, output: 0 };
+    return geminiUsage;
+}
+function addGeminiUsage({ model, input = 0, output = 0, song = false }) {
+    const u = currentGeminiUsage();
+    if (model) u.requests[model] = (u.requests[model] || 0) + 1;
+    u.input += input; u.output += output;
+    if (song) u.songs++;
+    try { fs.mkdirSync(path.dirname(geminiUsageFile), { recursive: true }); fs.writeFileSync(geminiUsageFile, JSON.stringify(u)); } catch (e) { }
+}
+const geminiAvailable = () => GEMINI_MODELS.some(m => (geminiCooldownUntil.get(m.id) || 0) <= Date.now());
+// 하루 한도는 태평양 시간 자정에 초기화 → 넉넉하게 다음 날 08:00 UTC까지 쉼
+function nextGeminiDayReset() {
+    const d = new Date(); d.setUTCHours(8, 0, 0, 0);
+    if (d.getTime() <= Date.now()) d.setUTCDate(d.getUTCDate() + 1);
+    return d.getTime();
+}
+const GEMINI_PROMPT = [
+    'You translate song lyrics into natural Korean for on-screen subtitles shown under each original line.',
+    'You receive the song title, the artist and a JSON array of lyric lines from one song. Return a JSON array with exactly the same number of items: item i is the Korean translation of line i.',
+    'Read the whole song first and translate with its context, story, tone and imagery in mind. Keep one consistent speech style and consistent pronouns through the song.',
+    'Translate meaning, not sound. Interjections, count-ins, calls and onomatopoeia get their natural Korean equivalent (for example the Japanese count-in 「せーの」 means "하나 둘 셋"). Loanwords written in katakana get the Korean word for what they mean. Metaphors and idioms keep their sense in natural Korean.',
+    'Never merge, split, reorder or skip lines, even when a sentence continues across lines: translate each line so it reads naturally on its own while following the sentence.',
+    'Write only the translation: no notes, no romanization, no quotation of the original. Keep brackets and quotation marks that the original line has.',
+    'If a line is already Korean, or is only a name or a vocalization with no meaning (such as "la la la" or "oh"), return it unchanged.',
+].join('\n');
 
-// 이번 달 보낸 글자 수 (Azure가 세는 방식처럼 공백·줄바꿈 포함 글자 수)
-const azureUsageFile = path.join(path.dirname(translationStoreFile), 'azure-usage.json');
-const thisMonth = () => new Date().toISOString().slice(0, 7); // Azure는 UTC 기준 달마다 초기화
-let azureUsage = { month: thisMonth(), chars: 0, songs: 0, songChars: 0, quotaExceeded: false };
-try { azureUsage = { ...azureUsage, ...JSON.parse(fs.readFileSync(azureUsageFile, 'utf8')) }; } catch (e) { }
-let azureLastError = null; // 'auth' | 'quota' | null — 설정 창 안내용
-function currentAzureUsage() {
-    if (azureUsage.month !== thisMonth()) azureUsage = { month: thisMonth(), chars: 0, songs: 0, songChars: 0, quotaExceeded: false };
-    return azureUsage;
-}
-// song: 곡 하나를 다 번역했을 때 그 곡에 쓴 글자 수 (남은 곡 수를 실제 평균으로 계산하려고)
-function addAzureUsage(chars, quotaExceeded, song) {
-    const u = currentAzureUsage();
-    u.chars += chars;
-    if (quotaExceeded) u.quotaExceeded = true;
-    if (song) { u.songs = (u.songs || 0) + 1; u.songChars = (u.songChars || 0) + song; }
+async function geminiRequest(key, model, lines, title, artist) {
+    const body = {
+        systemInstruction: { parts: [{ text: GEMINI_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: `Title: ${title || ''}\nArtist: ${artist || ''}\nLines (${lines.length}):\n${JSON.stringify(lines)}` }] }],
+        generationConfig: {
+            responseMimeType: 'application/json',
+            // 줄 수 제한(minItems/maxItems)은 줄마다 규칙이 늘어나 긴 곡에서 요청이 거절될 수 있어 넣지 않고, 받은 뒤 줄 수를 확인
+            responseJsonSchema: { type: 'array', items: { type: 'string' } },
+            thinkingConfig: { thinkingLevel: model.thinking },
+        },
+    };
+    let data;
     try {
-        fs.mkdirSync(path.dirname(azureUsageFile), { recursive: true });
-        fs.writeFileSync(azureUsageFile, JSON.stringify(u));
-    } catch (e) { }
-}
-
-async function azureRequest(creds, texts) {
-    const headers = { 'Ocp-Apim-Subscription-Key': creds.key, 'Content-Type': 'application/json' };
-    if (creds.region) headers['Ocp-Apim-Subscription-Region'] = creds.region;
-    try {
-        const { data } = await axios.post(AZURE_ENDPOINT, texts.map(Text => ({ Text })), { headers, timeout: 15000 });
-        addAzureUsage(texts.reduce((n, t) => n + [...t].length, 0));
-        azureLastError = null;
-        if (!Array.isArray(data) || data.length !== texts.length) throw new Error(`azure count ${data?.length}/${texts.length}`);
-        return data.map(d => String(d?.translations?.[0]?.text || ''));
+        ({ data } = await axios.post(`${GEMINI_ENDPOINT(model.id)}:generateContent`, body, {
+            headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, timeout: 90000,
+        }));
     } catch (e) {
-        const status = e.response?.status;
-        const code = e.response?.data?.error?.code;
-        if (status === 401) azureLastError = 'auth';
-        if (status === 403) { azureLastError = 'quota'; if (code === 403001 || code === 403000) addAzureUsage(0, true); }
+        if (e.response) addGeminiUsage({ model: model.id });
         throw e;
     }
+    const meta = data?.usageMetadata || {};
+    addGeminiUsage({ model: model.id, input: meta.promptTokenCount || 0, output: (meta.candidatesTokenCount || 0) + (meta.thoughtsTokenCount || 0) });
+    const text = (data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+    let arr;
+    try { arr = JSON.parse(text); } catch (e) { throw new Error('gemini: JSON이 아닌 답'); }
+    if (!Array.isArray(arr) || arr.length !== lines.length) throw new Error(`gemini: 줄 수가 다름 (${Array.isArray(arr) ? arr.length : '-'}/${lines.length})`);
+    return arr.map(t => String(t ?? '').trim());
 }
 
-// 줄 목록 → [{ tr, lang }] (구글 번역 함수와 같은 모양)
-async function azureTranslateLines(creds, lines) {
-    // 1) 곡 전체를 한 글로: 앞뒤 문맥을 보고 번역
-    const whole = (await azureRequest(creds, [lines.join('\n')]))[0];
-    const split = whole.split(/\r?\n/);
-    if (split.length === lines.length) return { results: split.map(tr => ({ tr, lang: '' })), mode: '문맥' };
-    // 2) 줄 수가 어긋나면 줄마다 따로 (한 번에 최대 1000줄)
-    console.log(`[가사 번역] Azure 문맥 번역 줄 수가 어긋남 (${split.length}/${lines.length}) → 줄별로 다시`);
-    const out = [];
-    for (let i = 0; i < lines.length; i += 1000) out.push(...await azureRequest(creds, lines.slice(i, i + 1000)));
-    return { results: out.map(tr => ({ tr, lang: '' })), mode: '줄별' };
+// 줄 목록 → 번역 목록. 모델마다 시도하고, 모두 실패하면 throw
+async function geminiTranslateLines(key, lines, title, artist) {
+    let lastErr = null;
+    for (const model of GEMINI_MODELS) {
+        if ((geminiCooldownUntil.get(model.id) || 0) > Date.now()) continue;
+        try {
+            const out = await geminiRequest(key, model, lines, title, artist);
+            geminiLastError = null;
+            return { results: out, model: model.id };
+        } catch (e) {
+            lastErr = e;
+            const status = e.response?.status;
+            const err = e.response?.data?.error;
+            if (status === 400 && /API key/i.test(err?.message || '') || status === 401 || status === 403) {
+                geminiLastError = 'auth';
+                geminiBadKey = key;
+                throw e; // 키 문제: 다른 모델도 같음
+            }
+            if (status === 429) {
+                const detail = JSON.stringify(err?.details || []);
+                const perDay = /PerDay/i.test(detail);
+                const retry = Number((detail.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/) || [])[1]);
+                geminiCooldownUntil.set(model.id, perDay ? nextGeminiDayReset() : Date.now() + Math.max(30, Math.min(retry || 60, 600)) * 1000);
+                console.log(`[가사 번역] Gemini ${model.id} ${perDay ? '오늘 무료 한도 초과' : '요청이 많음'} → ${perDay ? '내일' : '잠시 뒤'}까지 다음 모델로`);
+                if (!geminiAvailable()) geminiLastError = perDay ? 'quota' : null;
+                continue;
+            }
+            console.log(`[가사 번역] Gemini ${model.id} 실패 (${status || e.message}${err?.message ? `: ${String(err.message).slice(0, 120)}` : ''})`);
+        }
+    }
+    throw lastErr || new Error('gemini: 쓸 수 있는 모델 없음 (한도)');
+}
+// 503(모델 과부하)·500·시간 초과는 잠깐 뒤 다시 하면 대개 됨 → 두 모델을 차례로, 간격을 늘려 가며 최대 3번
+const GEMINI_RETRY_DELAYS = [0, 4000, 12000];
+const geminiTransient = (e) => [500, 502, 503, 504].includes(e.response?.status) || e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT' || e.code === 'ECONNRESET';
+async function geminiTranslateWithRetry(key, lines, title, artist) {
+    let lastErr;
+    for (const wait of GEMINI_RETRY_DELAYS) {
+        if (wait) {
+            console.log(`[가사 번역] Gemini가 바쁨 → ${wait / 1000}초 뒤 다시`);
+            await new Promise(r => setTimeout(r, wait));
+        }
+        try { return await geminiTranslateLines(key, lines, title, artist); }
+        catch (e) { lastErr = e; if (!geminiTransient(e)) throw e; }
+    }
+    lastErr.busy = true;
+    throw lastErr;
 }
 
-// Azure 이번 달 사용량 (설정 창에 표시). 키가 없으면 { set: false }
-//   ?check=1: 짧은 글자(2자)를 번역해 키·지역이 맞는지 확인 (키를 저장했을 때)
-app.get('/azure-usage', async (req, res) => {
-    const creds = await getAzureCreds();
-    if (!creds) return res.json({ set: false });
-    if (req.query.check) { try { await azureRequest(creds, ['Hi']); } catch (e) { if (!azureLastError) azureLastError = 'failed'; } }
-    const u = currentAzureUsage();
-    // 한 곡 평균 글자 수: 이번 달 3곡 이상 번역했으면 실제 평균, 아니면 1,000자로 어림
-    const perSong = u.songs >= 3 ? Math.max(100, Math.round(u.songChars / u.songs)) : 1000;
-    res.json({ set: true, count: u.chars, limit: AZURE_FREE_LIMIT, perSong, measured: u.songs >= 3, error: u.quotaExceeded ? 'quota' : azureLastError });
+const geminiInflight = new Map(); // 같은 곡을 동시에 두 번 보내지 않게 (다음 곡 미리 번역 + 곡 시작)
+function getStoredGemini(text) {
+    const item = translationStore.get(`gemini:${lyricsHash(text)}`);
+    if (!item) return null;
+    item.usedAt = Date.now(); saveTranslationStore();
+    return item.translations;
+}
+
+app.post('/translate-refine', async (req, res) => {
+    const lines = Array.isArray(req.body?.lines) ? req.body.lines.map(l => String(l ?? '')) : [];
+    if (lines.length === 0 || isKoreanLyrics(lines)) return res.json({ skip: true });
+    const text = lines.join('\n');
+    const stored = getStoredGemini(text);
+    if (stored) return res.json({ translations: stored });
+    const key = await getGeminiKey();
+    if (!key) return res.json({ error: 'no_key' });
+    if (key === geminiBadKey) return res.json({ error: 'auth' });
+    if (!geminiAvailable()) return res.json({ error: 'quota' });
+    const h = lyricsHash(text);
+    if (!geminiInflight.has(h)) {
+        geminiInflight.set(h, (async () => {
+            const unique = [...new Set(lines.filter(l => HAS_LETTER.test(l)))];
+            const t0 = Date.now();
+            const { results, model } = await geminiTranslateWithRetry(key, unique, req.body.title, req.body.artist);
+            const byLine = new Map(unique.map((line, i) => [line, results[i]]));
+            // 번역해도 그대로인 줄(이름·감탄사 등)은 번역 줄을 붙이지 않음
+            const translations = lines.map(line => { const tr = byLine.get(line) || ''; return tr && tr !== line.trim() ? tr : ''; });
+            const missing = unique.filter(l => !byLine.get(l)).length;
+            if (missing > unique.length / 2) throw new Error(`gemini: 빈 번역 ${missing}/${unique.length}줄`);
+            storeTranslation(text, 'gemini', translations, req.body.title, req.body.artist);
+            addGeminiUsage({ song: true });
+            console.log(`[가사 번역] ✨ Gemini(${model}) ${req.body.prefetch ? '⏭️ 다음 곡 ' : ''}${req.body.title || ''} ${unique.length}줄 ${Date.now() - t0}ms`);
+            return translations;
+        })().finally(() => geminiInflight.delete(h)));
+    }
+    try {
+        res.json({ translations: await geminiInflight.get(h) });
+    } catch (e) {
+        res.json({ error: geminiLastError || (e.busy ? 'busy' : 'failed') });
+    }
+});
+
+// Gemini 키 상태 (설정 창). ?check=1: 키가 맞는지 확인 (모델 정보만 읽음, 번역 한도를 쓰지 않음)
+app.get('/gemini-status', async (req, res) => {
+    const key = await getGeminiKey();
+    if (!key) return res.json({ set: false });
+    if (req.query.check) {
+        try {
+            await axios.get(GEMINI_ENDPOINT(GEMINI_MODELS[0].id), { headers: { 'x-goog-api-key': key }, timeout: 10000 });
+            geminiLastError = null;
+            geminiBadKey = '';
+        } catch (e) {
+            const status = e.response?.status;
+            geminiLastError = status === 400 || status === 401 || status === 403 ? 'auth' : 'failed';
+            if (geminiLastError === 'auth') geminiBadKey = key;
+        }
+    }
+    const u = currentGeminiUsage();
+    res.json({
+        set: true,
+        error: key === geminiBadKey ? 'auth' : geminiLastError === 'auth' ? null : geminiLastError || (geminiAvailable() ? null : 'quota'),
+        songs: u.songs, input: u.input, output: u.output,
+        // 모델별 오늘 요청 수, 오늘 한도를 넘어 쉬는 중인지
+        models: GEMINI_MODELS.map(m => ({ id: m.id, requests: u.requests[m.id] || 0, limited: (geminiCooldownUntil.get(m.id) || 0) > Date.now() })),
+    });
 });
 
 app.post('/translate', async (req, res) => {
@@ -1252,38 +1371,29 @@ app.post('/translate', async (req, res) => {
     if (lines.length === 0) return res.json({ translations: [] });
     const cacheKey = lines.join('\n');
     if (isKoreanLyrics(lines)) return res.json({ skip: true });
-    // Azure 키가 있으면 Azure 결과를 따로 저장 (키를 나중에 넣어도 구글 결과가 남아 있지 않게)
-    const creds = await getAzureCreds();
-    const engineCacheKey = (creds ? 'azure\n' : '') + cacheKey;
-    if (translationCache.has(engineCacheKey)) return res.json(translationCache.get(engineCacheKey));
-    const stored = getStoredTranslation(cacheKey, !!creds);
+    // Gemini로 번역해 둔 곡이면 그대로 (가장 정확한 번역)
+    const storedGemini = getStoredGemini(cacheKey);
+    if (storedGemini) {
+        console.log(`[가사 번역] 💾 저장된 Gemini 번역 사용: ${req.body.title || ''}`);
+        return res.json({ translations: storedGemini, engine: 'gemini' });
+    }
+    // Gemini 키가 있으면 빠른 번역을 보여 준 뒤 renderer가 /translate-refine으로 다시 요청 (refine)
+    const geminiKey = await getGeminiKey();
+    const refine = !!geminiKey && geminiKey !== geminiBadKey && geminiAvailable();
+    if (translationCache.has(cacheKey)) return res.json({ ...translationCache.get(cacheKey), refine });
+    const stored = getStoredTranslation(cacheKey);
     if (stored) {
         const body = { translations: stored.translations };
-        cacheSet(translationCache, engineCacheKey, body);
-        console.log(`[가사 번역] 💾 저장된 ${stored.engine === 'azure' ? 'Azure ' : ''}번역 사용: ${req.body.title || ''}`);
-        return res.json(body);
+        cacheSet(translationCache, cacheKey, body);
+        console.log(`[가사 번역] 💾 저장된 번역 사용: ${req.body.title || ''}`);
+        return res.json({ ...body, refine });
     }
 
     // 글자가 있는 줄만, 같은 줄은 한 번만 번역 (♪, 빈 줄, 반복되는 후렴 등)
     const unique = [...new Set(lines.filter(l => HAS_LETTER.test(l)))];
     try {
         const t0 = Date.now();
-        let results = null, engine = 'google', mode = '';
-        // 이번 달 한도를 이미 다 쓴 걸 알면 Azure에 보내지 않음 (다음 달에 다시)
-        if (creds && !currentAzureUsage().quotaExceeded) {
-            try {
-                const before = currentAzureUsage().chars;
-                ({ results, mode } = await azureTranslateLines(creds, unique));
-                addAzureUsage(0, false, currentAzureUsage().chars - before);
-                results.missing = results.filter(r => !r.tr.trim()).length;
-                engine = 'azure';
-            } catch (e) {
-                const status = e.response?.status;
-                const why = status === 403 ? '이번 달 무료 한도 초과' : status === 401 ? '키·지역 오류' : status === 429 ? '요청이 많음' : (status || e.message);
-                console.log(`[가사 번역] Azure 실패 (${why}) → 구글 번역으로`);
-            }
-        }
-        if (!results) results = await googleTranslateLines(unique);
+        const results = await googleTranslateLines(unique);
         const byLine = new Map(unique.map((line, i) => [line, results[i]]));
         const translations = lines.map(line => {
             const r = byLine.get(line);
@@ -1292,18 +1402,20 @@ app.post('/translate', async (req, res) => {
         });
         // 다시 요청해도 절반 넘게 비면 실패로 알림 (위젯이 "잠시 후 다시" 안내). 일부만 비면 있는 만큼 보여 주되 저장하지 않음 (다음에 다시 받게)
         if (results.missing > unique.length / 2) {
-            console.log(`[가사 번역] 실패: ${engine === 'azure' ? 'Azure' : '구글'}가 빈 번역을 돌려줌 (${results.missing}/${unique.length}줄)`);
-            return res.json({ error: 'failed' });
+            console.log(`[가사 번역] 실패: 구글이 빈 번역을 돌려줌 (${results.missing}/${unique.length}줄)`);
+            // 구글이 막혀도 Gemini 키가 있으면 Gemini 번역은 받아 볼 수 있게
+            return res.json({ error: 'failed', refine });
         }
         const body = { translations };
-        // Azure가 실패해 구글로 받은 결과는 저장하지 않음 (다음에 Azure로 다시 받게)
-        if (results.missing === 0 && (engine === 'azure' || !creds)) cacheSet(translationCache, engineCacheKey, body);
-        if (results.missing === 0) storeTranslation(cacheKey, engine, translations, req.body.title, req.body.artist);
-        console.log(`[가사 번역] ✅ ${engine === 'azure' ? `Azure(${mode}) ` : ''}${req.body.prefetch ? '⏭️ 다음 곡 ' : ''}${req.body.title || ''} ${unique.length}줄 ${Date.now() - t0}ms${results.missing ? ` (빈 번역 ${results.missing}줄)` : ''}`);
-        res.json(body);
+        if (results.missing === 0) {
+            cacheSet(translationCache, cacheKey, body);
+            storeTranslation(cacheKey, 'google', translations, req.body.title, req.body.artist);
+        }
+        console.log(`[가사 번역] ✅ ${req.body.prefetch ? '⏭️ 다음 곡 ' : ''}${req.body.title || ''} ${unique.length}줄 ${Date.now() - t0}ms${results.missing ? ` (빈 번역 ${results.missing}줄)` : ''}`);
+        res.json({ ...body, refine });
     } catch (e) {
         console.log(`[가사 번역] 실패: ${e.response?.status || e.message}`);
-        res.json({ error: e.response?.status === 429 ? 'rate_limited' : 'failed' });
+        res.json({ error: e.response?.status === 429 ? 'rate_limited' : 'failed', refine });
     }
 });
 
