@@ -2383,7 +2383,11 @@ async function refreshGeminiStatus(check = false) {
     else if (u.error) lines.push('Gemini에 연결하지 못했어요 · 구글 번역만 쓰는 중');
     // 오늘(태평양 시간 기준, 한국 시간 오후 4~5시에 초기화) 사용량. 남은 한도는 Google이 알려 주지 않아 AI Studio에서 확인
     lines.push(`오늘 번역한 곡 ${fmt(u.songs)}곡 · 토큰 입력 ${fmt(u.input)} / 출력 ${fmt(u.output)}`);
-    lines.push('요청 수 ' + (u.models || []).map(m => `${m.id.replace('gemini-', '')} ${fmt(m.requests)}회${m.limited ? '(한도)' : ''}`).join(' · '));
+    lines.push('요청 수 ' + (u.models || []).map(m => `${m.id.replace('gemini-', '')} ${fmt(m.requests)}회${m.limited ? '(쉬는 중)' : ''}`).join(' · '));
+    // 모델별 최근 오류 (성공하면 지워짐)
+    for (const m of u.models || []) {
+        if (m.lastError) lines.push(`${m.id.replace('gemini-', '')} 최근 오류: ${m.lastError.status} ${m.lastError.message}`.trim());
+    }
     el.replaceChildren(...lines.map(t => { const d = document.createElement('div'); d.textContent = t; return d; }));
 }
 refreshGeminiStatus();

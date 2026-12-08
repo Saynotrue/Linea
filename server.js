@@ -2,6 +2,34 @@ const express = require('express');
 const axios = require('axios');
 const WebSocket = require('ws');
 
+// ─── 로그 파일: 앱으로 실행하면 콘솔 로그가 보이지 않으므로 앱 데이터 폴더의 linea.log에도 남김 ───
+//   2MB를 넘으면 linea.old.log로 옮기고 새로 시작 (최대 약 4MB)
+{
+    const fsLog = require('fs');
+    const pathLog = require('path');
+    const logDir = process.env.LINEA_DATA_DIR || pathLog.join(require('os').homedir(), '.linea');
+    const logFile = pathLog.join(logDir, 'linea.log');
+    const LOG_MAX = 2 * 1024 * 1024;
+    let logSize = 0;
+    try { logSize = fsLog.statSync(logFile).size; } catch (e) { }
+    const origLog = console.log.bind(console);
+    console.log = (...args) => {
+        origLog(...args);
+        try {
+            const d = new Date();
+            const ts = `${d.toLocaleDateString('sv-SE')} ${d.toLocaleTimeString('en-GB')}`;
+            const line = `${ts} ${args.map(a => typeof a === 'string' ? a : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })()).join(' ')}\n`;
+            if (logSize > LOG_MAX) {
+                fsLog.renameSync(logFile, pathLog.join(logDir, 'linea.old.log'));
+                logSize = 0;
+            }
+            fsLog.mkdirSync(logDir, { recursive: true });
+            fsLog.appendFileSync(logFile, line);
+            logSize += Buffer.byteLength(line);
+        } catch (e) { }
+    };
+}
+
 const app = express();
 const PORT = process.env.PORT || 8888;
 const WS_PORT = 8889;
@@ -1184,7 +1212,11 @@ function getGeminiKey() {
     }
     return geminiShellPromise;
 }
-const geminiCooldownUntil = new Map(); // 모델 → 이 시각까지 요청하지 않음 (429)
+const geminiCooldownUntil = new Map(); // 모델 → 이 시각까지 요청하지 않음 (429, 연속 실패)
+const geminiModelError = new Map(); // 모델 → 최근 오류 { status, message, at } (설정 창에 표시)
+const geminiFailStreak = new Map(); // 모델 → 연속 실패 횟수 (한도 초과 제외)
+const GEMINI_FAIL_STREAK_MAX = 2;   // 이만큼 연달아 실패하면 그 모델은 잠시 건너뜀 (곡마다 실패를 기다리지 않게)
+const GEMINI_FAIL_PAUSE_MS = 30 * 60 * 1000;
 let geminiLastError = null; // 'auth' | 'quota' | null — 설정 창 안내용
 let geminiBadKey = ''; // 맞지 않는 것으로 확인된 키 (키를 바꾸기 전까지 다시 보내지 않음)
 // 사용량 (설정 창): Gemini는 키로 남은 한도를 알려 주지 않아 이 앱이 보낸 요청을 셈 (Google 기준 하루 = 태평양 시간)
@@ -1260,8 +1292,12 @@ async function geminiTranslateLines(key, lines, title, artist) {
     for (const model of GEMINI_MODELS) {
         if ((geminiCooldownUntil.get(model.id) || 0) > Date.now()) continue;
         try {
+            const t0 = Date.now();
             const out = await geminiRequest(key, model, lines, title, artist);
             geminiLastError = null;
+            geminiFailStreak.set(model.id, 0);
+            geminiModelError.delete(model.id);
+            console.log(`[가사 번역] Gemini ${model.id} 응답 ${Date.now() - t0}ms`);
             return { results: out, model: model.id };
         } catch (e) {
             lastErr = e;
@@ -1281,7 +1317,15 @@ async function geminiTranslateLines(key, lines, title, artist) {
                 if (!geminiAvailable()) geminiLastError = perDay ? 'quota' : null;
                 continue;
             }
-            console.log(`[가사 번역] Gemini ${model.id} 실패 (${status || e.message}${err?.message ? `: ${String(err.message).slice(0, 120)}` : ''})`);
+            const message = String(err?.message || e.message || '').slice(0, 200);
+            geminiModelError.set(model.id, { status: status || e.code || '', message, at: Date.now() });
+            const streak = (geminiFailStreak.get(model.id) || 0) + 1;
+            geminiFailStreak.set(model.id, streak);
+            console.log(`[가사 번역] Gemini ${model.id} 실패 (${status || e.code || ''}${message ? `: ${message}` : ''})${streak >= GEMINI_FAIL_STREAK_MAX ? ` → ${streak}번 연속 실패, 30분 동안 다음 모델로` : ''}`);
+            if (streak >= GEMINI_FAIL_STREAK_MAX && GEMINI_MODELS.some(m => m.id !== model.id && (geminiCooldownUntil.get(m.id) || 0) <= Date.now())) {
+                geminiCooldownUntil.set(model.id, Date.now() + GEMINI_FAIL_PAUSE_MS);
+                geminiFailStreak.set(model.id, 0);
+            }
         }
     }
     throw lastErr || new Error('gemini: 쓸 수 있는 모델 없음 (한도)');
@@ -1368,7 +1412,8 @@ app.get('/gemini-status', async (req, res) => {
         error: key === geminiBadKey ? 'auth' : geminiLastError === 'auth' ? null : geminiLastError || (geminiAvailable() ? null : 'quota'),
         songs: u.songs, input: u.input, output: u.output,
         // 모델별 오늘 요청 수, 오늘 한도를 넘어 쉬는 중인지
-        models: GEMINI_MODELS.map(m => ({ id: m.id, requests: u.requests[m.id] || 0, limited: (geminiCooldownUntil.get(m.id) || 0) > Date.now() })),
+        models: GEMINI_MODELS.map(m => ({ id: m.id, requests: u.requests[m.id] || 0, limited: (geminiCooldownUntil.get(m.id) || 0) > Date.now(), lastError: geminiModelError.get(m.id) || null })),
+        logFile: path.join(path.dirname(translationStoreFile), 'linea.log'),
     });
 });
 
