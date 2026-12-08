@@ -1214,12 +1214,16 @@ function nextGeminiDayReset() {
 const GEMINI_PROMPT = [
     'You translate song lyrics into natural Korean for on-screen subtitles shown under each original line.',
     'You receive the song title, the artist and a JSON array of lyric lines from one song. Return a JSON array with exactly the same number of items: item i is the Korean translation of line i.',
-    'Read the whole song first and translate with its context, story, tone and imagery in mind. Keep one consistent speech style and consistent pronouns through the song.',
+    'Read the whole song first and translate with its context, story, tone and imagery in mind. Keep consistent pronouns through the song.',
+    'Sentence endings (종결어미) must be unified across the whole song. Pick ONE speech level for the song and use it on every line: casual 반말 (해체, e.g. -어/-아, -야, -지, -네, -거야, -자) by default, as song lyrics usually are; use polite 해요체 (-요) only if the original song is clearly polite throughout. Never mix 반말 with -요 or -습니다 endings, and never use the plain written style (-다, -는다, -았다) for sentence endings. Lines that are not full sentences (noun phrases, fragments) may stay as they are without adding an ending.',
     'Translate meaning, not sound. Interjections, count-ins, calls and onomatopoeia get their natural Korean equivalent (for example the Japanese count-in 「せーの」 means "하나 둘 셋"). Loanwords written in katakana get the Korean word for what they mean. Metaphors and idioms keep their sense in natural Korean.',
     'Never merge, split, reorder or skip lines, even when a sentence continues across lines: translate each line so it reads naturally on its own while following the sentence.',
     'Write only the translation: no notes, no romanization, no quotation of the original. Keep brackets and quotation marks that the original line has.',
     'If a line is already Korean, or is only a name or a vocalization with no meaning (such as "la la la" or "oh"), return it unchanged.',
 ].join('\n');
+// 프롬프트를 바꾸면 올림: 이전 프롬프트로 저장한 Gemini 번역은 키가 있으면 다시 번역 (그동안은 빠른 번역으로 씀)
+//   2: 곡 전체 종결어미 통일 (반말 기본)
+const GEMINI_PROMPT_VERSION = 2;
 
 async function geminiRequest(key, model, lines, title, artist) {
     const body = {
@@ -1300,11 +1304,12 @@ async function geminiTranslateWithRetry(key, lines, title, artist) {
 }
 
 const geminiInflight = new Map(); // 같은 곡을 동시에 두 번 보내지 않게 (다음 곡 미리 번역 + 곡 시작)
+// stale: 이전 프롬프트로 번역한 것 (다시 번역할 대상)
 function getStoredGemini(text) {
     const item = translationStore.get(`gemini:${lyricsHash(text)}`);
     if (!item) return null;
     item.usedAt = Date.now(); saveTranslationStore();
-    return item.translations;
+    return { translations: item.translations, stale: (item.pv || 1) < GEMINI_PROMPT_VERSION };
 }
 
 app.post('/translate-refine', async (req, res) => {
@@ -1312,7 +1317,7 @@ app.post('/translate-refine', async (req, res) => {
     if (lines.length === 0 || isKoreanLyrics(lines)) return res.json({ skip: true });
     const text = lines.join('\n');
     const stored = getStoredGemini(text);
-    if (stored) return res.json({ translations: stored });
+    if (stored && !stored.stale) return res.json({ translations: stored.translations });
     const key = await getGeminiKey();
     if (!key) return res.json({ error: 'no_key' });
     if (key === geminiBadKey) return res.json({ error: 'auth' });
@@ -1329,6 +1334,7 @@ app.post('/translate-refine', async (req, res) => {
             const missing = unique.filter(l => !byLine.get(l)).length;
             if (missing > unique.length / 2) throw new Error(`gemini: 빈 번역 ${missing}/${unique.length}줄`);
             storeTranslation(text, 'gemini', translations, req.body.title, req.body.artist);
+            translationStore.get(`gemini:${lyricsHash(text)}`).pv = GEMINI_PROMPT_VERSION;
             addGeminiUsage({ song: true });
             console.log(`[가사 번역] ✨ Gemini(${model}) ${req.body.prefetch ? '⏭️ 다음 곡 ' : ''}${req.body.title || ''} ${unique.length}줄 ${Date.now() - t0}ms`);
             return translations;
@@ -1373,13 +1379,15 @@ app.post('/translate', async (req, res) => {
     if (isKoreanLyrics(lines)) return res.json({ skip: true });
     // Gemini로 번역해 둔 곡이면 그대로 (가장 정확한 번역)
     const storedGemini = getStoredGemini(cacheKey);
-    if (storedGemini) {
-        console.log(`[가사 번역] 💾 저장된 Gemini 번역 사용: ${req.body.title || ''}`);
-        return res.json({ translations: storedGemini, engine: 'gemini' });
-    }
     // Gemini 키가 있으면 빠른 번역을 보여 준 뒤 renderer가 /translate-refine으로 다시 요청 (refine)
     const geminiKey = await getGeminiKey();
     const refine = !!geminiKey && geminiKey !== geminiBadKey && geminiAvailable();
+    // 이전 프롬프트로 번역한 것이면, 다시 번역할 수 있을 때는 빠른 번역처럼 먼저 보여 주고 새로 번역
+    if (storedGemini && (!storedGemini.stale || !refine)) {
+        console.log(`[가사 번역] 💾 저장된 Gemini 번역 사용: ${req.body.title || ''}`);
+        return res.json({ translations: storedGemini.translations, engine: 'gemini' });
+    }
+    if (storedGemini) return res.json({ translations: storedGemini.translations, refine });
     if (translationCache.has(cacheKey)) return res.json({ ...translationCache.get(cacheKey), refine });
     const stored = getStoredTranslation(cacheKey);
     if (stored) {
