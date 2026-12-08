@@ -917,6 +917,43 @@ function fitBarLyric(el, container, startDelay = 0) {
     if (!isPlaying) el.__marquee.pause();
 }
 
+// ─── 곡별 가사 싱크 저장: ↑/↓나 설정 창으로 조절한 싱크를 곡마다 기억해 두고, 그 곡을 다시 들으면 자동으로 적용 ───
+//   곡: 유튜브 영상 ID(없으면 제목+가수). 가사가 바뀌면(다른 제공처 가사) 맞지 않으므로 가사 지문도 같을 때만 적용
+//   이 컴퓨터에만 저장 (localStorage, 최근 SYNC_OFFSETS_MAX곡). 0으로 되돌리면 지움
+const SYNC_OFFSETS_KEY = 'lyricsSyncOffsets';
+const SYNC_OFFSETS_MAX = 3000;
+function lyricsFingerprint(lyrics) {
+    let h = 2166136261; // FNV-1a
+    const text = `${lyrics.length}|${lyrics[0]?.time}|` + lyrics.map(l => l.text).join('\n');
+    for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(36);
+}
+function loadSyncOffsets() {
+    try { return JSON.parse(localStorage.getItem(SYNC_OFFSETS_KEY)) || {}; } catch (e) { return {}; }
+}
+function applySavedSyncOffset(lyrics) {
+    const saved = loadSyncOffsets()[lyrics.songKey];
+    const ms = saved && saved.fp === lyricsFingerprint(lyrics) ? saved.ms : 0;
+    if (ms === appConfig.syncOffset) return;
+    appConfig.syncOffset = ms;
+    saveSettings();
+    applyConfigToUI();
+    if (ms) showToast(`저장한 가사 싱크 ${ms > 0 ? '+' : ''}${ms}ms 적용`, 1800);
+}
+// 지금 곡의 싱크를 저장 (싱크를 조절할 때마다)
+function rememberSyncOffset() {
+    const lyrics = currentLyrics;
+    if (!lyrics.length || !lyrics.songKey) return;
+    const all = loadSyncOffsets();
+    if (appConfig.syncOffset) all[lyrics.songKey] = { ms: appConfig.syncOffset, fp: lyricsFingerprint(lyrics), at: Date.now() };
+    else delete all[lyrics.songKey];
+    const keys = Object.keys(all);
+    if (keys.length > SYNC_OFFSETS_MAX) {
+        keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - SYNC_OFFSETS_MAX).forEach(k => delete all[k]);
+    }
+    try { localStorage.setItem(SYNC_OFFSETS_KEY, JSON.stringify(all)); } catch (e) { }
+}
+
 // 🚨 매개변수에 videoId를 추가 (기본값 null)
 // lrclib 과부하(503)로 서버가 검색을 미룬 경우(retry) 다시 묻는 간격: 과부하가 풀리도록 점점 길게
 const LYRICS_BUSY_RETRY_DELAYS = [5000, 10000, 20000, 30000];
@@ -945,6 +982,8 @@ async function fetchLyrics(title, artist, album, videoId = null, retryCount = 0)
         if (currentLyrics.length > 0) {
             lyricsSettledTitle = title;
             lastLyricIdx = -1;
+            currentLyrics.songKey = videoId || `${title}\n${artist}`;
+            applySavedSyncOffset(currentLyrics);
             requestTranslation();
         } else {
             // 🚨 2. 재시도할 때도 videoId를 잊지 않고 넘겨줍니다.
@@ -1332,6 +1371,7 @@ document.addEventListener('keydown', (e) => {
         e.preventDefault();
         appConfig.syncOffset += e.key === 'ArrowUp' ? 50 : -50;
         saveSettings();
+        rememberSyncOffset();
         applyConfigToUI();
         showSyncToast();
     }
@@ -1732,7 +1772,7 @@ async function syncWithServer() {
                 if (lpArtist) lpArtist.textContent = track.artist;
             } else {
                 if (isSongChanged) localProgress = track.progress > 5000 ? 0 : track.progress;
-                // 싱크 조절은 곡마다 다르므로 곡이 바뀌면 0으로 초기화
+                // 싱크 조절은 곡마다 다르므로 곡이 바뀌면 0으로 초기화 (그 곡에 저장해 둔 싱크가 있으면 가사를 받은 뒤 적용)
                 if (isSongChanged && appConfig.syncOffset !== 0) {
                     appConfig.syncOffset = 0;
                     saveSettings();
@@ -2390,8 +2430,8 @@ document.getElementById('auto-fade-toggle')?.addEventListener('change', (e) => {
     });
 });
 
-document.getElementById('offset-minus')?.addEventListener('click', () => { appConfig.syncOffset -= 100; saveSettings(); applyConfigToUI(); });
-document.getElementById('offset-plus')?.addEventListener('click', () => { appConfig.syncOffset += 100; saveSettings(); applyConfigToUI(); });
+document.getElementById('offset-minus')?.addEventListener('click', () => { appConfig.syncOffset -= 100; saveSettings(); rememberSyncOffset(); applyConfigToUI(); });
+document.getElementById('offset-plus')?.addEventListener('click', () => { appConfig.syncOffset += 100; saveSettings(); rememberSyncOffset(); applyConfigToUI(); });
 
 document.querySelectorAll('.theme-pill[data-theme]').forEach(btn => {
     btn.addEventListener('click', (e) => { appConfig.theme = e.currentTarget.dataset.theme; saveSettings(); applyConfigToUI(); applyConfigToApp(); });
