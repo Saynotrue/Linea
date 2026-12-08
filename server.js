@@ -1251,11 +1251,21 @@ const GEMINI_PROMPT = [
     'Translate meaning, not sound. Interjections, count-ins, calls and onomatopoeia get their natural Korean equivalent (for example the Japanese count-in 「せーの」 means "하나 둘 셋"). Loanwords written in katakana get the Korean word for what they mean. Metaphors and idioms keep their sense in natural Korean.',
     'Never merge, split, reorder or skip lines, even when a sentence continues across lines: translate each line so it reads naturally on its own while following the sentence.',
     'Write only the translation: no notes, no romanization, no quotation of the original. Keep brackets and quotation marks that the original line has.',
-    'If a line is already Korean, or is only a name or a vocalization with no meaning (such as "la la la" or "oh"), return it unchanged.',
+    'Every line that contains words in a language other than Korean must be translated, even in a song that is partly Korean (K-pop songs often have English lines: translate those English lines too) and even when the line ends with a vocalization such as "ay" or "ooh" (keep the vocalization, translate the rest). Lines in parentheses (background vocals) are translated too. For a line that mixes Korean and another language, translate the non-Korean part and keep the Korean part.',
+    'Return a line unchanged only when it is entirely Korean already, or consists only of vocalizations with no meaning (such as "la la la", "oh", "ooh", "ay", "yeah") or a name.',
 ].join('\n');
 // 프롬프트를 바꾸면 올림: 이전 프롬프트로 저장한 Gemini 번역은 키가 있으면 다시 번역 (그동안은 빠른 번역으로 씀)
 //   2: 곡 전체 종결어미 통일 (반말 기본)
-const GEMINI_PROMPT_VERSION = 2;
+//   3: 한국어가 섞인 곡의 영어 줄, "ay"로 끝나는 줄, 괄호 줄도 빠짐없이 번역 (+ 빠진 줄은 구글 번역으로 채움)
+const GEMINI_PROMPT_VERSION = 3;
+
+// 번역이 있어야 하는 줄: 한글이 없고, 외국어 단어가 있으며, 뜻 없는 소리("ooh", "ay", "la la")만으로 된 줄이 아님
+const VOCAL_WORD = /^(o+h+|o+|a+h+|a+y+|e+y+|ye+a+h+|yeah|hey+|la+|na+|da+|woo+|wo+ah|whoa|uh+|mm+|hm+|ha+|eh+|yo+|huh|ooh|uh-huh|baby)$/i;
+function lineNeedsTranslation(line) {
+    if (/[\uAC00-\uD7A3]/.test(line)) return false;
+    const words = (line.match(/[\p{L}]+/gu) || []).filter(w => w.length >= 2 || /[\u3040-\u30FF\u4E00-\u9FFF]/.test(w));
+    return words.some(w => !VOCAL_WORD.test(w));
+}
 
 async function geminiRequest(key, model, lines, title, artist) {
     const body = {
@@ -1373,6 +1383,15 @@ app.post('/translate-refine', async (req, res) => {
             const t0 = Date.now();
             const { results, model } = await geminiTranslateWithRetry(key, unique, req.body.title, req.body.artist);
             const byLine = new Map(unique.map((line, i) => [line, results[i]]));
+            // Gemini가 빠뜨린 줄(빈 번역, 원문 그대로)인데 번역이 있어야 하는 줄은 구글 번역으로 채움
+            const missed = unique.filter(l => { const tr = (byLine.get(l) || '').trim(); return (!tr || tr === l.trim()) && lineNeedsTranslation(l); });
+            if (missed.length) {
+                try {
+                    const g = await googleTranslateLines(missed);
+                    missed.forEach((l, i) => { const r = g[i]; if (r && r.lang !== 'ko' && r.tr.trim() && r.tr.trim() !== l.trim()) byLine.set(l, r.tr.trim()); });
+                    console.log(`[가사 번역] Gemini가 빠뜨린 ${missed.length}줄은 구글 번역으로 채움: ${req.body.title || ''}`);
+                } catch (e) { /* 채우지 못하면 빈 채로 */ }
+            }
             // 번역해도 그대로인 줄(이름·감탄사 등)은 번역 줄을 붙이지 않음
             const translations = lines.map(line => { const tr = byLine.get(line) || ''; return tr && tr !== line.trim() ? tr : ''; });
             const missing = unique.filter(l => !byLine.get(l)).length;
