@@ -2434,6 +2434,60 @@ document.getElementById('gemini-key-input')?.addEventListener('keydown', (e) => 
 });
 document.getElementById('gemini-key-clear')?.addEventListener('click', () => saveGeminiKey(''));
 
+// ─── 설정 창: 업데이트 ─────────────────────────────────
+// 앱 새 버전: main.js(update-check.js)가 GitHub 최신 릴리즈와 비교해 알려 줌
+//   Windows 설치형은 백그라운드에서 받아 두고 끌 때 설치, 그 밖에는 다운로드 페이지를 엶
+function renderUpdateStatus(u) {
+    if (!u) return;
+    const version = document.getElementById('update-version');
+    const text = document.getElementById('update-app');
+    const btn = document.getElementById('update-action');
+    if (!version || !text || !btn) return;
+    version.textContent = `지금 ${u.current}`;
+    version.classList.toggle('set', !!u.latest && !u.available);
+    let msg = '', label = '';
+    if (u.available && u.downloaded) { msg = `새 버전(${u.latest})을 받아 뒀어요. 앱을 끄면 설치돼요.`; label = '지금 다시 시작해서 업데이트'; }
+    else if (u.available && u.autoInstall) msg = `새 버전(${u.latest})을 받는 중이에요. 다 받으면 앱을 끌 때 설치돼요.`;
+    else if (u.available) { msg = `새 버전(${u.latest})이 나왔어요.`; label = '다운로드 페이지 열기'; }
+    else if (u.latest) msg = '최신 버전이에요.';
+    text.textContent = msg;
+    text.classList.toggle('warn', !!u.available);
+    btn.textContent = label;
+    btn.hidden = !label;
+}
+ipcRenderer.invoke('get-update-status').then(renderUpdateStatus).catch(() => { });
+ipcRenderer.on('update-status', (event, u) => renderUpdateStatus(u));
+document.getElementById('update-action')?.addEventListener('click', () => ipcRenderer.send('update-action'));
+
+// 유튜브 뮤직 연결(Linea Connector 확장 프로그램·Tampermonkey 스크립트)이 오래됐는지 (Linea Player는 앱 안에 들어 있어 해당 없음)
+//   확장 프로그램은 크롬이 자동으로 업데이트하지 않으므로 새 zip을 받아 덮어 풀어야 함. Tampermonkey는 9.7부터 스스로 업데이트
+let scriptOutdatedNotified = false;
+async function refreshClientStatus() {
+    let c;
+    try { c = await fetch('http://127.0.0.1:8888/client-status').then(r => r.json()); } catch (e) { return; }
+    const text = document.getElementById('update-script');
+    const help = document.getElementById('update-script-help');
+    if (!text || !help) return;
+    if (!c?.outdated) { text.hidden = true; help.hidden = true; return; }
+    const now = c.version ? `지금 ${c.version}` : '지금 9.6 이하';
+    text.textContent = c.host === 'tampermonkey'
+        ? `Tampermonkey 스크립트가 오래됐어요 (${now}, ${c.required} 이상 필요). 새 tampermonkey.js로 바꿔 주세요. ${c.required}부터는 Tampermonkey가 알아서 업데이트해요.`
+        : c.host === 'connector'
+            ? `Linea Connector 확장 프로그램이 오래됐어요 (${now}, ${c.required} 이상 필요). 새 zip을 받아 같은 폴더에 덮어 풀고, 크롬 확장 프로그램 관리 화면에서 새로고침(↻)을 눌러 주세요.`
+            : `유튜브 뮤직 연결이 오래됐어요 (${now}, ${c.required} 이상 필요). Linea Connector 확장 프로그램은 새 zip을 받아 같은 폴더에 덮어 풀고 새로고침(↻), Tampermonkey는 새 tampermonkey.js로 바꿔 주세요.`;
+    text.hidden = false;
+    help.hidden = false;
+    if (!scriptOutdatedNotified) {
+        scriptOutdatedNotified = true;
+        ipcRenderer.send('script-outdated', { host: c.host, version: c.version, required: c.required });
+    }
+}
+document.getElementById('update-script-help')?.addEventListener('click', () => {
+    require('electron').shell.openExternal('https://github.com/Saynotrue/Linea#설치-방식-고르기');
+});
+setTimeout(refreshClientStatus, 15000); // 유튜브 뮤직 탭이 곡 정보를 보내기 시작한 뒤
+setInterval(refreshClientStatus, 5 * 60 * 1000);
+
 document.getElementById('opacity-slider')?.addEventListener('input', (e) => {
     appConfig.opacity = parseFloat(e.target.value);
     document.getElementById('opacity-value').textContent = Math.round(appConfig.opacity * 100) + '%';
@@ -2503,6 +2557,8 @@ ipcRenderer.on('open-settings', (event, opts) => {
     modal.classList.add('show');
     wakeFromIdle(); // 숨겨진 커서를 다시 보이게
     refreshGeminiStatus();
+    refreshClientStatus();
+    ipcRenderer.invoke('get-update-status').then(renderUpdateStatus).catch(() => { });
 });
 
 ipcRenderer.on('show-widget-after-settings', () => document.body.classList.remove('settings-open'));

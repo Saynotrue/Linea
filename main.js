@@ -1,4 +1,5 @@
 const { app, BrowserWindow, screen, Tray, Menu, nativeImage, nativeTheme, globalShortcut, ipcMain, powerSaveBlocker, safeStorage, session, webFrameMain } = require('electron');
+const { startUpdateCheck, getUpdateState, onUpdateState, installOrOpen, notifyOnce, RELEASE_PAGE } = require('./update-check');
 const path = require('path');
 const fs = require('fs');
 
@@ -43,6 +44,14 @@ function geminiKeyStatus() {
     return { set: false };
 }
 ipcMain.handle('get-gemini-key-status', () => geminiKeyStatus());
+// 새 버전 (설정 창의 "업데이트" 칸)
+ipcMain.handle('get-update-status', () => getUpdateState());
+ipcMain.on('update-action', () => installOrOpen());
+// 유튜브 뮤직 연결(확장 프로그램·Tampermonkey 스크립트)이 오래됐을 때 시스템 알림 (필요한 버전마다 한 번)
+ipcMain.on('script-outdated', (event, info) => {
+    const what = info?.host === 'tampermonkey' ? 'Tampermonkey 스크립트' : info?.host === 'connector' ? 'Linea Connector 확장 프로그램' : 'Linea Connector(또는 Tampermonkey 스크립트)';
+    notifyOnce(`script:${info?.required}`, `${what}를 업데이트해 주세요`, `${info?.required} 이상이 필요해요. 설정 창 아래 "업데이트" 칸에서 받는 방법을 볼 수 있어요.`, () => require('electron').shell.openExternal(RELEASE_PAGE));
+});
 ipcMain.handle('set-gemini-key', (event, input) => {
     const key = String(input?.key || '').trim();
     // Gemini API 키: 새 키(인증 키)는 AQ.로 시작, 예전 키(표준 키)는 AIza로 시작. 영문·숫자·_·-·.
@@ -92,6 +101,9 @@ app.whenReady().then(() => {
     // 번역한 곡 저장 파일(translations.json) 위치
     process.env.LINEA_DATA_DIR = app.getPath('userData');
     require('./server.js');
+    // 새 버전 확인 (설정 창·트레이 메뉴에 표시, Windows 설치형은 자동으로 받아 두고 끌 때 설치)
+    startUpdateCheck();
+    onUpdateState((s) => { if (win && !win.isDestroyed()) win.webContents.send('update-status', s); });
 
     const { width, height } = screen.getPrimaryDisplay().workAreaSize;
     const barWidth = BAR_WIDTH;
@@ -209,7 +221,17 @@ app.whenReady().then(() => {
     // ─── 4. 동적 컨텍스트 메뉴 ────────────────────────────
     function getDynamicContextMenu() {
         const isWindowVisible = isWindowShown();
+        const update = getUpdateState();
+        const updateItems = update.available ? [
+            {
+                label: update.downloaded ? `다시 시작해서 업데이트 (${update.latest})` : update.autoInstall ? `새 버전 받는 중… (${update.latest})` : `새 버전 받기 (${update.latest})`,
+                enabled: update.downloaded || !update.autoInstall,
+                click: () => installOrOpen(),
+            },
+            { type: 'separator' },
+        ] : [];
         return Menu.buildFromTemplate([
+            ...updateItems,
             {
                 label: '설정',
                 click: () => {

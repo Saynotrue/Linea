@@ -1761,3 +1761,13 @@ body.fullscreen-mode.idle #art-video-shield {
 .translate-usage.warn {
     color: #ffb36b;
 }
+
+/* 설정 창: 업데이트 칸 (새 버전 받기 / 다시 시작해서 업데이트 / 스크립트 받는 방법) */
+#update-section .update-btn {
+    align-self: flex-start;
+    margin-top: 6px;
+}
+
+#update-section #update-script {
+    margin-top: 6px;
+}

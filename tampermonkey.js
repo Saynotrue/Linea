@@ -1,16 +1,23 @@
 // ==UserScript==
 // @name         Linea Connector (YouTube Music)
 // @namespace    http://tampermonkey.net/
-// @version      9.6
+// @version      9.7
 // @author       You
 // @match        https://music.youtube.com/*
 // @match        https://www.youtube.com/embed/*
 // @grant        none
 // @run-at       document-start
+// @updateURL    https://raw.githubusercontent.com/Saynotrue/Linea/main/tampermonkey.js
+// @downloadURL  https://raw.githubusercontent.com/Saynotrue/Linea/main/tampermonkey.js
 // ==/UserScript==
 
 (function () {
     'use strict';
+
+    // 위젯에 알려 주는 스크립트 버전 (위 @version과 같게). 오래됐으면 위젯이 업데이트를 안내함
+    const SCRIPT_VERSION = '9.7';
+    // Linea Connector 확장 프로그램은 이 파일 앞에 LINEA_CONNECTOR = true를 붙여 씀 (linea-connector/sync.js)
+    const SCRIPT_HOST = typeof LINEA_CONNECTOR !== 'undefined' && LINEA_CONNECTOR ? 'connector' : 'tampermonkey';
 
     // 유튜브 뮤직 페이지 안의 다른 프레임에서는 실행하지 않음 (임베드 플레이어는 아래 자막 추출 전용으로만 실행)
     if (location.hostname === 'music.youtube.com' && window.top !== window.self) return;
@@ -418,7 +425,8 @@
             volume: player?.getVolume ? player.getVolume() : (video ? Math.round(video.volume * 100) : undefined),
             muted: player?.isMuted ? player.isMuted() : !!video?.muted,
             next: getNextTrack(info.videoId),
-            linkedVideo: getLinkedVideo(info.videoId, response)
+            linkedVideo: getLinkedVideo(info.videoId, response),
+            script: { version: SCRIPT_VERSION, host: SCRIPT_HOST },
         };
 
         fetch("http://127.0.0.1:8888/update-state", {

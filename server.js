@@ -197,7 +197,33 @@ app.get('/art-video', (req, res) => res.type('html').send(ART_VIDEO_PAGE));
 
 app.post('/update-state', (req, res) => {
     playerState = req.body;
+    lastStateAt = Date.now();
     res.json({ ok: true });
+});
+
+// ─── 유튜브 뮤직 연결(Linea Connector 확장 프로그램·Tampermonkey 스크립트) 버전 ───
+// 9.7부터 곡 정보와 함께 스크립트 버전(script.version)과 종류(script.host: connector | tampermonkey)를 보냄
+//   보내지 않으면 9.6 이하 → 위젯이 설정 창·시스템 알림으로 업데이트를 안내
+// 이 앱과 함께 나온 스크립트 버전. 스크립트를 고쳐 앱과 함께 꼭 바꿔야 할 때 올림
+const REQUIRED_SCRIPT_VERSION = '9.7';
+let lastStateAt = 0;
+const versionLess = (a, b) => {
+    const x = String(a).split('.').map(n => parseInt(n, 10) || 0), y = String(b).split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0);
+    return false;
+};
+app.get('/client-status', (req, res) => {
+    // Linea Player는 스크립트가 앱 안에 들어 있어 항상 맞는 버전
+    if (process.env.LINEA_BUNDLED_SCRIPT) return res.json({ bundled: true, connected: true, outdated: false, required: REQUIRED_SCRIPT_VERSION });
+    const connected = Date.now() - lastStateAt < 10000; // 유튜브 뮤직 탭이 열려 있음 (1초마다 곡 정보를 보냄)
+    const script = playerState?.script || null;
+    res.json({
+        connected,
+        version: script?.version || null,
+        host: script?.host || null,
+        required: REQUIRED_SCRIPT_VERSION,
+        outdated: connected && (!script?.version || versionLess(script.version, REQUIRED_SCRIPT_VERSION)),
+    });
 });
 
 // 최근 조회 결과 캐시 (오래된 항목부터 삭제)
