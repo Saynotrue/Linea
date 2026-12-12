@@ -7,6 +7,10 @@ let currentLyrics = [];
 let lastTitle = '';
 let lastArtist = '';
 let isFetchingLyrics = false;
+let shownTitle = ''; // 화면에 보이는 곡 제목 (원래 제목. displayTitle 전)
+// 제목에서 "(feat. ~)" 이후를 뺀 것으로 비교: 유튜브 뮤직이 피처링 표기를 늦게 붙여 줘도 다른 곡으로 보지 않음
+const FEAT_TAIL = /\s*[(\[（]\s*(?:feat|ft|featuring)\b.*$/i;
+const sameSongTitle = (a, b) => a === b || (a || '').replace(FEAT_TAIL, '') === (b || '').replace(FEAT_TAIL, '');
 let lyricsSettledTitle = ''; // 가사 찾기가 끝난(찾았거나 끝내 없음) 곡 — 그 전에는 다음 곡을 미리 준비하지 않음
 let lastLyricIdx = -1;
 let isPausedDisplayed = false;
@@ -1025,8 +1029,15 @@ function splitTitleParts(title) {
 // 따옴표로 감싼 곡명 (서버 parseOriginalSong과 같은 기준. 예: "네네코 마시로(Neneko Mashiro) | ‘봄꿈’" → 봄꿈)
 const QUOTED_TITLE = /(?:^|[\s|ㅣ｜/])[‘'"“]([^’'"”]{1,60})[’'"”](?=$|[\s|ㅣ｜/,])/;
 
+// 커버 곡 표시는 남김: 긴 영상 제목을 곡명만 남기며 "【COVER】", "┃Cover by ~" 등이 지워졌으면 곡명 뒤에 "(Cover)"를 붙임
+const COVER_MARK = /\bcover(?:ed)?\b|커버|歌ってみた/i;
 function displayTitle(title) {
     const raw = (title || '').trim();
+    const base = songTitleOnly(raw);
+    return COVER_MARK.test(raw) && !COVER_MARK.test(base) ? `${base} (Cover)` : base;
+}
+
+function songTitleOnly(raw) {
     const quoted = raw.match(QUOTED_TITLE);
     if (quoted) return quoted[1].trim();
     if (!/\s[\/|｜]\s|[ㅣ┃│]|[\[【]/.test(raw)) return raw;
@@ -1041,7 +1052,8 @@ function displayTitle(title) {
     }
     const cleaned = songPart
         .replace(/\[[^\]]*\]|【[^】]*】/g, ' ')
-        .replace(/[(（][^)）]*(cover|커버|official|m\/?v|live|라이브|ver\.?|version|歌ってみた)[^)）]*[)）]/gi, ' ')
+        // 피처링 괄호 "(feat. Oliver)"는 이름에 ver·live 같은 글자가 있어도 지우지 않음
+        .replace(/[(（](?!\s*(?:feat|ft|featuring)\b)[^)）]*(cover|커버|official|m\/?v|live|라이브|ver\.?|version|歌ってみた)[^)）]*[)）]/gi, ' ')
         .replace(/\s+/g, ' ')
         .replace(/^[\s\-–~:]+|[\s\-–~:]+$/g, '')
         .trim();
@@ -1705,7 +1717,7 @@ async function syncWithServer() {
         // 다음 곡이 지금 곡과 같은 영상으로 잡힌 경우는 건너뜀 (같은 곡을 두 번 검색하지 않게)
         // 지금 곡 가사 찾기가 끝난 뒤에만 (지금 곡 번역보다 다음 곡이 먼저 서버에 들어가지 않게)
         if (track.next && track.next.videoId !== track.videoId && track.playing && track.progress > PREFETCH_AFTER_MS
-            && lyricsSettledTitle === track.title) prefetchNextTrack(track.next);
+            && sameSongTitle(lyricsSettledTitle, track.title)) prefetchNextTrack(track.next);
 
         // 진행 시간은 측정 시점 기준이므로, 그 뒤로 흐른 시간(전송·폴링 지연)만큼 보정
         if (track.playing && track.sampledAt) {
@@ -1747,8 +1759,16 @@ async function syncWithServer() {
         document.getElementById('vinyl-record')?.classList.add('playing');
         isPausedDisplayed = false;
 
-        const isSongChanged = track.title !== lastTitle;
+        const isSongChanged = !sameSongTitle(track.title, lastTitle);
         const isArtistChanged = track.artist !== lastArtist;
+        // 같은 곡인데 제목에 "(feat. ~)"가 늦게 붙은 경우: 가사는 그대로 두고 보이는 제목만 바꿈
+        if (!isSongChanged && track.title && track.title !== shownTitle && sameSongTitle(shownTitle, track.title)) {
+            shownTitle = track.title;
+            document.getElementById('title').textContent = displayTitle(track.title);
+            fitTitle();
+            const lpTitleEl = document.getElementById('lp-widget-title');
+            if (lpTitleEl) lpTitleEl.textContent = displayTitle(track.title);
+        }
 
         // 2. 곡 변경 처리 및 UI 초기화
         if (track.title && track.title !== 'YouTube Music' && (isSongChanged || isArtistChanged)) {
@@ -1792,6 +1812,7 @@ async function syncWithServer() {
 
                 await new Promise(r => setTimeout(r, 400));
 
+                shownTitle = track.title;
                 document.getElementById('title').textContent = displayTitle(track.title);
                 fitTitle();
                 document.getElementById('artist').textContent = track.artist || 'Unknown Artist';
@@ -2047,7 +2068,7 @@ async function sendControlRequest(command) {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ playing: wasPlaying })
         });
     } else {
-        lastTitle = ''; lastLyricIdx = -1; currentLyrics = []; updateLyrics('', '🎵', '');
+        lastTitle = ''; shownTitle = ''; lastLyricIdx = -1; currentLyrics = []; updateLyrics('', '🎵', '');
         await fetch(`http://127.0.0.1:8888/${command}`, { method: 'POST' });
     }
     setTimeout(syncWithServer, 500);

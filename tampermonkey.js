@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linea Connector (YouTube Music)
 // @namespace    http://tampermonkey.net/
-// @version      9.5
+// @version      9.6
 // @author       You
 // @match        https://music.youtube.com/*
 // @match        https://www.youtube.com/embed/*
@@ -235,6 +235,34 @@
         return 0;
     }
 
+    // 유튜브 뮤직은 곡에 따라 mediaSession 제목에서 "(feat. ~)"를 뺌 (예: "BO$$ (Feat. SAAY, ...)" → "BO$$")
+    //   → 같은 곡의 다른 제목(플레이어 바, 플레이어 API)에 피처링 괄호가 있으면 붙여 씀
+    const FEAT_OPEN = /[(\[（]\s*(?:feat|ft|featuring)\b/i;
+    const FEAT_CLOSE = { '(': ')', '[': ']', '（': '）' };
+    function featPart(text) {
+        const m = FEAT_OPEN.exec(text || '');
+        if (!m) return '';
+        const open = text[m.index], close = FEAT_CLOSE[open];
+        let depth = 0; // "(feat. 선우 (THE BOYZ))"처럼 괄호 안의 괄호까지
+        for (let i = m.index; i < text.length; i++) {
+            if (text[i] === open) depth++;
+            else if (text[i] === close && --depth === 0) return text.slice(0, i + 1); // 피처링 괄호 끝까지 ("(Prod. by ~) (feat. ~)"면 둘 다)
+        }
+        return '';
+    }
+    function withFeat(title, ...others) {
+        const t = (title || '').trim();
+        if (!t || /\b(?:feat|ft|featuring)\b/i.test(t)) return title;
+        for (const o of others) {
+            const s = (o || '').trim();
+            // 다른 곡 제목(곡이 막 바뀌는 중, "Love"와 "Lovers")은 쓰지 않음
+            if (!s.toLowerCase().startsWith(t.toLowerCase()) || !/^[\s(\[（]/.test(s.slice(t.length))) continue;
+            const f = featPart(s.slice(t.length)).trim();
+            if (f) return `${t} ${f}`;
+        }
+        return title;
+    }
+
     // 곡 정보: mediaSession(유튜브 뮤직이 직접 채움) → 플레이어 API → 플레이어 바 DOM 순으로 조회
     // 🚨 페이지 전체를 대상으로 한 셀렉터(yt-formatted-string.title 등)는 홈 화면 카드 제목을 잘못 집어오므로 사용 금지
     function getTrackInfo() {
@@ -257,6 +285,9 @@
             }
             if (!albumArt) albumArt = bar.querySelector('.thumbnail-image-wrapper img, img')?.src || '';
         }
+
+        const barTitleEl = bar?.querySelector('.content-info-wrapper .title');
+        title = withFeat(title, barTitleEl?.getAttribute('title'), barTitleEl?.textContent, videoData.title);
 
         // 자동 생성 아티스트 채널은 "K/DA - Topic"처럼 " - Topic"이 붙음
         artist = artist.replace(/\s+-\s+Topic$/i, '');
