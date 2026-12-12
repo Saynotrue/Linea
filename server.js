@@ -1191,6 +1191,10 @@ const GEMINI_MODELS = [
     { id: 'gemini-3.8-flash', thinking: 'LOW' },       // 무료 등급 Flash 중 가장 똑똑한 모델 (thinking은 낮게: 번역이라 깊게 생각할 필요 없고 빨라짐)
     { id: 'gemini-3.5-flash-lite', thinking: 'MINIMAL' }, // 위 모델 한도를 다 쓰면 (무료, 더 가볍고 빠름)
 ];
+// 3.8 Flash는 무료 등급 요청이 몰리면 503(high demand)을 내거나, 답이 수십 초(최대 1분 넘게) 늦어짐
+//   → 뒤에 쓸 수 있는 모델이 있으면 이 시간까지만 기다리고 다음 모델(Lite)로 넘어감
+//   지금 듣는 곡은 짧게, 다음 곡 미리 번역은 여유 있게. 마지막 모델은 넘어갈 곳이 없으니 끝까지 기다림
+const GEMINI_WAIT_MS = { now: 15000, prefetch: 60000, last: 90000 };
 const GEMINI_KEY_RE = /^[0-9A-Za-z_\-.]{20,300}$/; // 새 키(인증 키)는 AQ.로, 예전 키는 AIza로 시작
 let geminiShellPromise = null;
 function getGeminiKey() {
@@ -1262,7 +1266,7 @@ function lineNeedsTranslation(line) {
     return words.some(w => !VOCAL_WORD.test(w));
 }
 
-async function geminiRequest(key, model, lines, title, artist) {
+async function geminiRequest(key, model, lines, title, artist, timeout = GEMINI_WAIT_MS.last) {
     const body = {
         systemInstruction: { parts: [{ text: GEMINI_PROMPT }] },
         contents: [{ role: 'user', parts: [{ text: `Title: ${title || ''}\nArtist: ${artist || ''}\nLines (${lines.length}):\n${JSON.stringify(lines)}` }] }],
@@ -1276,7 +1280,7 @@ async function geminiRequest(key, model, lines, title, artist) {
     let data;
     try {
         ({ data } = await axios.post(`${GEMINI_ENDPOINT(model.id)}:generateContent`, body, {
-            headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, timeout: 90000,
+            headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, timeout,
         }));
     } catch (e) {
         if (e.response) addGeminiUsage({ model: model.id });
@@ -1292,13 +1296,15 @@ async function geminiRequest(key, model, lines, title, artist) {
 }
 
 // 줄 목록 → 번역 목록. 모델마다 시도하고, 모두 실패하면 throw
-async function geminiTranslateLines(key, lines, title, artist) {
+async function geminiTranslateLines(key, lines, title, artist, prefetch = false) {
     let lastErr = null;
-    for (const model of GEMINI_MODELS) {
+    for (const [i, model] of GEMINI_MODELS.entries()) {
         if ((geminiCooldownUntil.get(model.id) || 0) > Date.now()) continue;
+        const hasNext = GEMINI_MODELS.slice(i + 1).some(m => (geminiCooldownUntil.get(m.id) || 0) <= Date.now());
+        const wait = !hasNext ? GEMINI_WAIT_MS.last : prefetch ? GEMINI_WAIT_MS.prefetch : GEMINI_WAIT_MS.now;
         try {
             const t0 = Date.now();
-            const out = await geminiRequest(key, model, lines, title, artist);
+            const out = await geminiRequest(key, model, lines, title, artist, wait);
             geminiLastError = null;
             geminiFailStreak.set(model.id, 0);
             geminiModelError.delete(model.id);
@@ -1322,7 +1328,8 @@ async function geminiTranslateLines(key, lines, title, artist) {
                 if (!geminiAvailable()) geminiLastError = perDay ? 'quota' : null;
                 continue;
             }
-            const message = String(err?.message || e.message || '').slice(0, 200);
+            const timedOut = !e.response && (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT');
+            const message = timedOut ? `${wait / 1000}초 안에 답이 없음 (Gemini 서버가 바쁨)` : String(err?.message || e.message || '').slice(0, 200);
             geminiModelError.set(model.id, { status: status || e.code || '', message, at: Date.now() });
             const streak = (geminiFailStreak.get(model.id) || 0) + 1;
             geminiFailStreak.set(model.id, streak);
@@ -1338,14 +1345,14 @@ async function geminiTranslateLines(key, lines, title, artist) {
 // 503(모델 과부하)·500·시간 초과는 잠깐 뒤 다시 하면 대개 됨 → 두 모델을 차례로, 간격을 늘려 가며 최대 3번
 const GEMINI_RETRY_DELAYS = [0, 4000, 12000];
 const geminiTransient = (e) => [500, 502, 503, 504].includes(e.response?.status) || e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT' || e.code === 'ECONNRESET';
-async function geminiTranslateWithRetry(key, lines, title, artist) {
+async function geminiTranslateWithRetry(key, lines, title, artist, prefetch = false) {
     let lastErr;
     for (const wait of GEMINI_RETRY_DELAYS) {
         if (wait) {
             console.log(`[가사 번역] Gemini가 바쁨 → ${wait / 1000}초 뒤 다시`);
             await new Promise(r => setTimeout(r, wait));
         }
-        try { return await geminiTranslateLines(key, lines, title, artist); }
+        try { return await geminiTranslateLines(key, lines, title, artist, prefetch); }
         catch (e) { lastErr = e; if (!geminiTransient(e)) throw e; }
     }
     lastErr.busy = true;
@@ -1376,7 +1383,7 @@ app.post('/translate-refine', async (req, res) => {
         geminiInflight.set(h, (async () => {
             const unique = [...new Set(lines.filter(l => HAS_LETTER.test(l)))];
             const t0 = Date.now();
-            const { results, model } = await geminiTranslateWithRetry(key, unique, req.body.title, req.body.artist);
+            const { results, model } = await geminiTranslateWithRetry(key, unique, req.body.title, req.body.artist, !!req.body.prefetch);
             const byLine = new Map(unique.map((line, i) => [line, results[i]]));
             // Gemini가 빠뜨린 줄(빈 번역, 원문 그대로)인데 번역이 있어야 하는 줄은 구글 번역으로 채움
             const missed = unique.filter(l => { const tr = (byLine.get(l) || '').trim(); return (!tr || tr === l.trim()) && lineNeedsTranslation(l); });
