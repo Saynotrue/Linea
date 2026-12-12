@@ -1152,9 +1152,9 @@ body.fullscreen-mode #btn-translate {
     right: 4vw;
 }
 
-/* 번역 중: 버튼이 천천히 깜빡임 */
-body.fullscreen-mode #btn-translate.loading,
-body.fullscreen-mode #btn-translate.ai-working {
+/* 번역 중: 버튼 배경은 그대로 두고 아이콘(가A 글자)만 천천히 깜빡임 */
+body.fullscreen-mode #btn-translate.loading svg,
+body.fullscreen-mode #btn-translate.ai-working svg {
     animation: translate-pulse 1.2s ease-in-out infinite;
 }
 

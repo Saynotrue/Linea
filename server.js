@@ -1132,10 +1132,9 @@ async function googleTranslateLines(lines) {
 }
 
 // ─── 번역한 곡 저장 (앱을 다시 켜도 그대로) ─────────────────
-// 한 번 번역한 곡은 이 컴퓨터의 앱 데이터 폴더(translations.json)에 저장해 두고, 같은 가사면 다시 번역하지 않고 바로 씀
+// Gemini로 번역한 곡은 이 컴퓨터의 앱 데이터 폴더(translations.json)에 저장해 두고, 같은 가사면 다시 번역하지 않고 바로 씀
 //   (Gemini 무료 한도를 아끼고 기다림이 없음). 가사 내용이 같으면 같은 곡으로 봄
-//   엔진별로 따로 저장: Gemini 번역이 있으면 그것을, 없으면 구글 번역을 씀
-//   (예전 버전에서 Azure로 번역해 저장한 곡('azure:')은 구글 번역 대신 빠른 번역으로 씀)
+//   구글 번역은 저장하지 않음 (금방 다시 받을 수 있으므로 앱이 켜져 있는 동안만 메모리에 둠)
 //   최대 TRANSLATION_STORE_MAX곡. 넘치면 가장 오래 안 쓴 곡부터 지움
 const fs = require('fs');
 const path = require('path');
@@ -1145,8 +1144,13 @@ const translationStoreFile = path.join(process.env.LINEA_DATA_DIR || path.join(r
 const translationStore = new Map(); // `${engine}:${가사 해시}` → { translations, title, artist, usedAt }
 try {
     const saved = JSON.parse(fs.readFileSync(translationStoreFile, 'utf8'));
-    for (const [k, v] of saved.items || []) translationStore.set(k, v);
-    console.log(`[가사 번역] 저장된 번역 ${translationStore.size}곡 불러옴`);
+    // Gemini 번역만 저장함. 예전 버전이 저장한 구글·Azure 번역은 불러올 때 버림
+    let dropped = 0;
+    for (const [k, v] of saved.items || []) {
+        if (k.startsWith('gemini:')) translationStore.set(k, v); else dropped++;
+    }
+    console.log(`[가사 번역] 저장된 Gemini 번역 ${translationStore.size}곡 불러옴${dropped ? ` (예전 구글·Azure 번역 ${dropped}곡 지움)` : ''}`);
+    if (dropped) setTimeout(() => writeTranslationStore(), 0);
 } catch (e) { /* 처음 실행이면 파일이 없음 */ }
 let translationStoreTimer = null;
 function saveTranslationStore() {
@@ -1169,15 +1173,6 @@ function writeTranslationStore() {
     } catch (e) { console.log(`[가사 번역] 번역 저장 실패: ${e.message}`); }
 }
 const lyricsHash = (text) => crypto.createHash('sha1').update(text).digest('hex');
-// 빠른 번역(구글, 또는 예전에 저장한 Azure 번역)
-function getStoredTranslation(text) {
-    const h = lyricsHash(text);
-    for (const engine of ['azure', 'google']) {
-        const item = translationStore.get(`${engine}:${h}`);
-        if (item) { item.usedAt = Date.now(); saveTranslationStore(); return { translations: item.translations, engine }; }
-    }
-    return null;
-}
 function storeTranslation(text, engine, translations, title, artist) {
     translationStore.set(`${engine}:${lyricsHash(text)}`, { translations, title: title || '', artist: artist || '', usedAt: Date.now() });
     saveTranslationStore();
@@ -1453,13 +1448,6 @@ app.post('/translate', async (req, res) => {
     }
     if (storedGemini) return res.json({ translations: storedGemini.translations, refine });
     if (translationCache.has(cacheKey)) return res.json({ ...translationCache.get(cacheKey), refine });
-    const stored = getStoredTranslation(cacheKey);
-    if (stored) {
-        const body = { translations: stored.translations };
-        cacheSet(translationCache, cacheKey, body);
-        console.log(`[가사 번역] 💾 저장된 번역 사용: ${req.body.title || ''}`);
-        return res.json({ ...body, refine });
-    }
 
     // 글자가 있는 줄만, 같은 줄은 한 번만 번역 (♪, 빈 줄, 반복되는 후렴 등)
     const unique = [...new Set(lines.filter(l => HAS_LETTER.test(l)))];
@@ -1479,10 +1467,8 @@ app.post('/translate', async (req, res) => {
             return res.json({ error: 'failed', refine });
         }
         const body = { translations };
-        if (results.missing === 0) {
-            cacheSet(translationCache, cacheKey, body);
-            storeTranslation(cacheKey, 'google', translations, req.body.title, req.body.artist);
-        }
+        // 구글 번역은 파일에 저장하지 않고, 앱이 켜져 있는 동안만 메모리에 둠
+        if (results.missing === 0) cacheSet(translationCache, cacheKey, body);
         console.log(`[가사 번역] ✅ ${req.body.prefetch ? '⏭️ 다음 곡 ' : ''}${req.body.title || ''} ${unique.length}줄 ${Date.now() - t0}ms${results.missing ? ` (빈 번역 ${results.missing}줄)` : ''}`);
         res.json({ ...body, refine });
     } catch (e) {
