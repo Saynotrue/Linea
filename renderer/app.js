@@ -2138,11 +2138,7 @@ function startEQ() {
         // 꼭대기 부드럽게 (1.4.2에서 막대가 꼭대기에 붙는 시간이 약 10%로 너무 잦았음):
         //   높이 비율이 이 값을 넘으면 꼭대기로 갈수록 점점 덜 올라감 (딱 잘리지 않고 천천히 다가감)
         const ADAPT_KNEE = 0.7;
-        // 화면 높이를 한 번 더 부드럽게 따라감 (막대가 한 프레임에 확 튀지 않게). 올라갈 때 / 내려올 때 시간 상수(ms)
-        //   실제 곡 비교: 꼭대기에 붙는 시간 8~11% → 1% 이하, 한 프레임에 6px 넘게 튀는 경우 12~17% → 2~3%
-        const BAR_RISE_MS = 60;
-        const BAR_FALL_MS = 160;
-        const shownHeights = new Array(10).fill(BAR_MIN_PX);
+        //   실제 곡 비교: 꼭대기에 붙는 시간 8~11% → 0.7~2.4% (움직임의 빠르기는 그대로)
         const softTop = x => x <= ADAPT_KNEE ? x : ADAPT_KNEE + (1 - ADAPT_KNEE) * (1 - Math.exp(-(x - ADAPT_KNEE) / (1 - ADAPT_KNEE)));
         function renderVisualizer() {
             if (!isPlaying) {
@@ -2197,11 +2193,7 @@ function startEQ() {
                     adaptVar[index] += ((smoothed - adaptMean[index]) ** 2 - adaptVar[index]) * k;
                     const z = (smoothed - adaptMean[index]) / Math.max(ADAPT_SD_FLOOR, Math.sqrt(adaptVar[index]));
                     const level = Math.min(1, softTop(Math.max(0, (ADAPT_REST + z * ADAPT_Z_GAIN) * Math.min(1, smoothed / ADAPT_QUIET))));
-                    const targetHeight = BAR_MIN_PX + level * (BAR_MAX_PX - BAR_MIN_PX);
-                    const heightDiff = targetHeight - shownHeights[index];
-                    shownHeights[index] += heightDiff * (1 - Math.exp(-dt / (heightDiff > 0 ? BAR_RISE_MS : BAR_FALL_MS)));
-                    if (Math.abs(heightDiff) > 0.1) isAnimating = true;
-                    bar.style.height = `${shownHeights[index].toFixed(1)}px`;
+                    bar.style.height = `${(BAR_MIN_PX + level * (BAR_MAX_PX - BAR_MIN_PX)).toFixed(1)}px`;
                 } else {
                     let totalVolume = currentValues.reduce((a, b) => a + b, 0);
                     bar.style.transform = `scaleY(1) translateY(${Math.sin((Date.now() / 150) + index) * ((totalVolume / 10 / 25) + 2)}px)`;
