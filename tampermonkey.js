@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linea Connector (YouTube Music)
 // @namespace    http://tampermonkey.net/
-// @version      9.7
+// @version      9.8
 // @author       You
 // @match        https://music.youtube.com/*
 // @match        https://www.youtube.com/embed/*
@@ -15,7 +15,7 @@
     'use strict';
 
     // 위젯에 알려 주는 스크립트 버전 (위 @version과 같게). 오래됐으면 위젯이 업데이트를 안내함
-    const SCRIPT_VERSION = '9.7';
+    const SCRIPT_VERSION = '9.8';
     // Linea Connector 확장 프로그램은 이 파일 앞에 LINEA_CONNECTOR = true를 붙여 씀 (linea-connector/sync.js)
     const SCRIPT_HOST = typeof LINEA_CONNECTOR !== 'undefined' && LINEA_CONNECTOR ? 'connector' : 'tampermonkey';
 
@@ -638,11 +638,14 @@
     let animationFrameId = null;
     let watchdogTimer = null;
     let audioTicker = null;
-    // 🚨 저음 전용 분석기: 기본 분석기(256)는 한 칸이 약 172Hz라 킥·서브 베이스(40~150Hz)를 구분하지 못함
-    //    → 칸을 약 21Hz로 잘게 나누는 분석기(2048)를 따로 두고 낮은 막대 4개만 여기서 계산 (나머지 막대는 그대로)
-    let bassAnalyser = null;
-    // 낮은 막대 4개의 주파수 범위(Hz): 킥·서브 베이스 / 베이스 / 저음 / 중저음
-    const BASS_BANDS = [[40, 90], [90, 180], [180, 350], [350, 700]];
+    // 🚨 막대용 분석기: 기본 분석기(256)는 한 칸이 약 172Hz라 킥·서브 베이스(40~150Hz)를 구분하지 못함
+    //    → 칸을 약 21Hz로 잘게 나누는 분석기(2048)를 따로 두고 막대 10개를 모두 여기서 계산
+    //    (기본 분석기는 소리가 지나가는 길과 '소리가 나는지' 확인에만 씀)
+    let bandAnalyser = null;
+    // 막대 10개의 주파수 범위(Hz): 한 칸마다 대략 두 배씩 (iPhone 다이나믹 아일랜드처럼 들리는 범위 전체)
+    //   킥·서브 베이스 / 베이스 / 저음 / 중저음 / 중음 / 보컬 / 기타·건반 윗부분 / 심벌·하이햇 / 'ㅅ·ㅊ' 소리 / 공기감
+    //   (9.7까지는 위쪽 6개가 1.1~4.5kHz 6칸이라, 자주 튀는 하이햇·심벌(5kHz 이상)이 막대에 안 잡혔음)
+    const EQ_BANDS = [[40, 90], [90, 180], [180, 350], [350, 700], [700, 1400], [1400, 2800], [2800, 5000], [5000, 8000], [8000, 11000], [11000, 15000]];
     let fadeGain = null; // 일시정지/이동 때 소리를 부드럽게 줄였다 올리는 음량 단계 (유튜브 뮤직 볼륨 값은 그대로)
 
     // 🚨 볼륨 보정: 영상 볼륨은 분석기에 들어가기 전에 적용되므로, 유튜브 뮤직 볼륨을 줄이면 파형도 작아짐.
@@ -658,7 +661,7 @@
         if (Math.abs(v - compensatedVolume) < 0.001) return;
         compensatedVolume = v;
         const offset = 20 * Math.log10(v);
-        for (const node of [analyser, bassAnalyser]) {
+        for (const node of [analyser, bandAnalyser]) {
             if (!node) continue;
             try {
                 node.minDecibels = BASE_MIN_DB + offset;
@@ -674,14 +677,15 @@
 
         ws.onopen = () => {
             const dataArray = new Uint8Array(analyser.frequencyBinCount);
-            const bassData = new Uint8Array(bassAnalyser.frequencyBinCount);
+            const bandData = new Uint8Array(bandAnalyser.frequencyBinCount);
             // 각 범위에 해당하는 칸 번호 (칸 폭 = 샘플레이트 / fftSize)
-            const binWidth = audioCtx.sampleRate / bassAnalyser.fftSize;
-            const bassBins = BASS_BANDS.map(([lo, hi]) => [Math.max(1, Math.floor(lo / binWidth)), Math.ceil(hi / binWidth)]);
-            // 범위 안에서 가장 큰 값 (한 칸이 좁아 소리가 특정 칸에 몰리므로 평균보다 최댓값이 실제 세기에 가까움)
+            const binWidth = audioCtx.sampleRate / bandAnalyser.fftSize;
+            const bandBins = EQ_BANDS.map(([lo, hi]) => [Math.max(1, Math.floor(lo / binWidth)), Math.ceil(hi / binWidth)]);
+            // 범위 안에서 가장 큰 값 (한 칸이 좁아 소리가 특정 칸에 몰리므로 평균보다 최댓값이 실제 세기에 가까움.
+            //   높은 범위도 평균을 쓰면 조용한 칸이 섞여 하이햇이 칠 때의 튐이 묻힘 → 실제 곡 비교에서 최댓값이 더 잘 움직임)
             const bandPeak = ([from, to]) => {
                 let peak = 0;
-                for (let i = from; i <= to && i < bassData.length; i++) if (bassData[i] > peak) peak = bassData[i];
+                for (let i = from; i <= to && i < bandData.length; i++) if (bandData[i] > peak) peak = bandData[i];
                 return peak;
             };
             if (animationFrameId) cancelAnimationFrame(animationFrameId);
@@ -703,27 +707,20 @@
                     try {
                         mediaSource = audioCtx.createMediaElementSource(currentVideo);
                         mediaSource.connect(analyser);
-                        mediaSource.connect(bassAnalyser);
+                        mediaSource.connect(bandAnalyser);
                     } catch (e) { }
                 }
 
                 if (analyser && ws.readyState === WebSocket.OPEN && currentVideo && !currentVideo.paused) {
                     compensateVolume(currentVideo.volume);
                     analyser.getByteFrequencyData(dataArray);
-                    bassAnalyser.getByteFrequencyData(bassData);
+                    bandAnalyser.getByteFrequencyData(bandData);
 
                     let hasAudio = false;
                     for (let i = 0; i < 10; i++) { if (dataArray[i] > 0) hasAudio = true; }
 
                     if (hasAudio) {
-                        const eqData = [
-                            // 낮은 막대 4개: 저음 전용 분석기 (40~90 / 90~180 / 180~350 / 350~700Hz)
-                            ...bassBins.map(bandPeak),
-                            // 나머지 6개: 기존 분석기 (약 1.0 / 1.4 / 2.1 / 2.8 / 3.4 / 4.1kHz)
-                            dataArray[6] || 0, dataArray[8] || 0,
-                            dataArray[12] || 0, dataArray[16] || 0, dataArray[20] || 0,
-                            dataArray[24] || 0
-                        ];
+                        const eqData = bandBins.map(bandPeak);
                         ws.send(JSON.stringify({ type: 'eq_data', data: eqData, db: [BASE_MIN_DB, BASE_MAX_DB] }));
                     }
                 }
@@ -784,9 +781,9 @@
             analyser = audioCtx.createAnalyser();
             analyser.fftSize = 256;
             analyser.smoothingTimeConstant = 0.4;
-            bassAnalyser = audioCtx.createAnalyser();
-            bassAnalyser.fftSize = 2048;
-            bassAnalyser.smoothingTimeConstant = 0.4;
+            bandAnalyser = audioCtx.createAnalyser();
+            bandAnalyser.fftSize = 2048;
+            bandAnalyser.smoothingTimeConstant = 0.4;
             // 영상 → 분석기 → 페이드 음량 → 스피커 (이퀄라이저는 페이드 전 소리를 분석하므로 영향 없음)
             fadeGain = audioCtx.createGain();
             analyser.connect(fadeGain);

@@ -2118,42 +2118,23 @@ function startEQ() {
         // 막대 높이(px): 소리가 없을 때는 막대 폭만 한 둥근 점, 최대는 바 높이(44px) 안에 들어가도록
         const BAR_MIN_PX = 3.5;
         const BAR_BASE_PX = 16;
-        // 움직임 강조: 막대마다 최근 평균 높이를 천천히 따라가는 기준선을 두고, 기준선에서 벗어난 만큼을 키워서 보여줌
-        //   → 계속 큰 소리(예: 베이스가 큰 곡의 저음역)는 낮아지고 비트가 칠 때의 변화가 크게 보임
-        let baselines = new Array(10).fill(0);
-        const BASELINE_RISE_MS = 1500;  // 기준선이 올라가는 속도 (느리게 → 비트가 기준선에 묻히지 않음)
-        const BASELINE_FALL_MS = 300;   // 기준선이 내려가는 속도 (조용해지면 빠르게 따라 내려감)
-        const BASELINE_WEIGHT = 0.8;    // 기준선을 얼마나 빼는지
-        const MOTION_GAIN = 2.6;        // 남은 변화량을 얼마나 키우는지
-        // 🚨 저음역 가중치: 저음(킥·서브 베이스, 탬퍼몽키의 저음 전용 분석기 값)은 계속 크게 울려 평균이 높으므로
-        //    기준선을 고음보다 조금 더 빼고 변화량을 더 키우며, 높이 배율을 줘서 평소 높이를 올리고 비트 때는 꼭대기까지 닿게 함
-        //    (막대 0·1 = 저음, 2 = 중간값으로 자연스럽게 연결)
-        const BAR_BASELINE_WEIGHT = [0.82, 0.82, 0.81];
-        const BAR_MOTION_GAIN = [4.0, 4.0, 3.3];
-        const BAR_RELEASE_MS = [80, 80, 95];
-        const BAR_BOOST = [1.6, 1.6, 1.4]; // 저음 막대 높이 배율 (없는 막대는 아래 고음 배율 계산을 따름)
-        const BASELINE_SNAP_RATIO = 0.5; // 기준선이 소리의 절반보다 낮으면
-        const BASELINE_LOCK_MS = 400;    // 이 시간 동안 기준선을 소리에 고정
-        let baselineLock = new Array(10).fill(0);
-
         // 막대 최대 높이 (기본 16px의 배수, 바 높이 44px 안에 들어가도록)
         const EQ_MAX_SCALE = 2.0;
+        const BAR_MAX_PX = BAR_BASE_PX * EQ_MAX_SCALE;
 
-        // 🥁 저음 막대(0~3) 자동 맞춤: 곡마다 저음이 깔린 정도가 달라 위 고정 계산으로는 북소리가 묻히는 곡이 있음
-        //   (예: Imagine Dragons - Thunder는 저음 값이 늘 최대치 근처(193~252)라 막대가 거의 같은 높이에 머묾)
-        //   → 막대마다 최근 평균과 흔들림 폭(표준편차)을 재고, 평균에서 튄 정도를 그 곡의 흔들림 폭 기준으로 보여 줌
-        //     킥이 칠 때만 튀고 사이에는 내려감. 실제 곡 녹화로 맞춘 값 (Thunder 움직임 약 3배, 일반 곡도 활발)
-        //   3번(350~700Hz, 중저음)도 보컬·코드처럼 계속 나는 소리가 많아 예전 계산으로는 거의 안 움직여서 포함
-        //   (녹화한 세 곡에서 저음 0~3번 움직임이 고음 막대와 비슷하거나 조금 크게, 꼭대기에 붙는 시간 10% 이하)
-        const ADAPTIVE_BARS = 4;
+        // 🎵 iPhone 다이나믹 아일랜드처럼 막대 10개를 모두 같은 방식으로 그림:
+        //   곡마다, 그리고 주파수마다 소리 크기가 크게 달라서(저음은 늘 크고 하이햇은 작음) 크기 그대로 그리면 한쪽만 움직임
+        //   → 막대마다 최근 평균과 흔들림 폭(표준편차)을 재고, 평균에서 튄 정도를 그 막대의 흔들림 폭 기준으로 보여 줌
+        //     킥·하이햇처럼 칠 때만 튀고 사이에는 내려감. 저음과 고음이 똑같은 기준으로 움직임
+        //   (예전에는 저음 4개만 이렇게 하고 고음 6개는 다른 계산이라 저음만 크게 움직였고, 고음은 1~4.5kHz만 봤음)
+        //   실제 곡(Grand Escape, Thunder, Way Back Home)으로 맞춤: 막대마다 평균 높이 약 14px, 꼭대기에 붙는 시간 15% 이하
         const ADAPT_STAT_MS = 1500; // 평균·흔들림 폭을 재는 시간
         const ADAPT_REST = 0.25;    // 평균일 때의 높이 비율
         const ADAPT_Z_GAIN = 0.55;  // 흔들림 폭 1배만큼 튀면 높이 비율을 이만큼 올림
         const ADAPT_SD_FLOOR = 3;   // 흔들림이 거의 없을 때 작은 차이가 과하게 커지지 않게
-        const ADAPT_QUIET = 40;     // 이보다 작은 소리는 낮게 (조용한 구간)
-        const BAR_MAX_PX = BAR_BASE_PX * EQ_MAX_SCALE;
-        const adaptMean = new Array(ADAPTIVE_BARS).fill(null);
-        const adaptVar = new Array(ADAPTIVE_BARS).fill(0);
+        const ADAPT_QUIET = 40;     // 이보다 작은 소리는 낮게 (조용한 구간, 그 범위에 소리가 거의 없을 때)
+        const adaptMean = new Array(10).fill(null);
+        const adaptVar = new Array(10).fill(0);
         function renderVisualizer() {
             if (!isPlaying) {
                 latestEqData = new Array(10).fill(0);
@@ -2190,7 +2171,7 @@ function startEQ() {
                 const db = minDb + (raw / 255) * (maxDb - minDb);
                 let targetValue = (raw > 0 ? (db + 100) / 70 * 255 : 0) * 0.5;
                 const diff = targetValue - currentValues[index];
-                const tau = diff > 0 ? ATTACK_MS : (BAR_RELEASE_MS[index] ?? RELEASE_MS);
+                const tau = diff > 0 ? ATTACK_MS : RELEASE_MS;
                 currentValues[index] += diff * (1 - Math.exp(-dt / tau));
 
                 if (Math.abs(diff) < 0.1) {
@@ -2200,21 +2181,7 @@ function startEQ() {
                 }
 
                 const smoothed = Math.max(0, currentValues[index]);
-                // 재생 시작/일시정지 후 재개처럼 기준선이 소리보다 한참 낮으면, 소리가 자리 잡을 때까지 잠깐 기준선을 소리에 고정
-                //   (천천히 따라가게 두면 처음 1~2초 동안 모든 막대가 최대로 튀었다가 내려옴)
-                if (baselines[index] < smoothed * BASELINE_SNAP_RATIO) baselineLock[index] = BASELINE_LOCK_MS;
-                if (baselineLock[index] > 0) {
-                    baselines[index] = smoothed;
-                    baselineLock[index] -= dt;
-                } else {
-                    const baseTau = smoothed > baselines[index] ? BASELINE_RISE_MS : BASELINE_FALL_MS;
-                    baselines[index] += (smoothed - baselines[index]) * (1 - Math.exp(-dt / baseTau));
-                }
-                const weight = BAR_BASELINE_WEIGHT[index] ?? BASELINE_WEIGHT;
-                const gain = BAR_MOTION_GAIN[index] ?? MOTION_GAIN;
-                let value = Math.max(0, (smoothed - baselines[index] * weight) * gain);
-
-                if (visualizerMode === 'BARS' && index < ADAPTIVE_BARS) {
+                if (visualizerMode === 'BARS') {
                     const k = 1 - Math.exp(-dt / ADAPT_STAT_MS);
                     if (adaptMean[index] === null || smoothed === 0) { adaptMean[index] = smoothed; adaptVar[index] = 0; }
                     adaptMean[index] += (smoothed - adaptMean[index]) * k;
@@ -2222,14 +2189,6 @@ function startEQ() {
                     const z = (smoothed - adaptMean[index]) / Math.max(ADAPT_SD_FLOOR, Math.sqrt(adaptVar[index]));
                     const level = Math.max(0, Math.min(1, (ADAPT_REST + z * ADAPT_Z_GAIN) * Math.min(1, smoothed / ADAPT_QUIET)));
                     bar.style.height = `${(BAR_MIN_PX + level * (BAR_MAX_PX - BAR_MIN_PX)).toFixed(1)}px`;
-                } else if (visualizerMode === 'BARS') {
-                    // 최소 높이는 배율을 곱한 뒤 마지막에 적용 (먼저 적용하면 고음 막대의 최소 높이까지 배율만큼 커져,
-                    // 조용할 때 저음은 점인데 고음은 막대로 떠 있게 됨)
-                    let baseScale = (value / 255) * 1.75;
-                    // 고음일수록 소리가 작으므로 높이 배율을 키움 (저음은 위 가중치로 움직임을 키우므로 추가 배율 없음)
-                    let boostMultiplier = BAR_BOOST[index] ?? 1 + (index / (bars.length - 1)) * 1.5;
-                    const scale = Math.min(baseScale * boostMultiplier, EQ_MAX_SCALE);
-                    bar.style.height = `${Math.max(BAR_MIN_PX, BAR_BASE_PX * scale).toFixed(1)}px`;
                 } else {
                     let totalVolume = currentValues.reduce((a, b) => a + b, 0);
                     bar.style.transform = `scaleY(1) translateY(${Math.sin((Date.now() / 150) + index) * ((totalVolume / 10 / 25) + 2)}px)`;
