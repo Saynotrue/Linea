@@ -559,12 +559,14 @@ function splitTitle(full, artist = '', originalArtist = '') {
         main = m[1];
     }
     if (dashPart) extras.push(dashPart);
-    if (originalArtist && extras.some(e => /^cover$/i.test(e))) {
+    // 서버가 원곡 가수를 알려 주면 커버곡 (채널 가수와 원곡 가수가 다름). 제목에 커버 표시가 없어도 "Cover"를 붙임
+    if (originalArtist && !extras.some(e => /^cover$/i.test(e))) extras.push('Cover');
+    if (originalArtist) {
         // "(全方向美少女 / noa)"처럼 원곡자가 든 괄호는 원곡자 이름만 (곡명은 이미 위에 있음)
         const n = t => t.toLowerCase().replace(/\s+/g, '');
         const at = extras.findIndex(e => n(e).includes(n(originalArtist)));
         if (at >= 0) extras[at] = originalArtist;
-        else if (extras.length === 1) extras.unshift(originalArtist);
+        else extras.splice(extras.findIndex(e => /^cover$/i.test(e)), 0, originalArtist);
     }
     if (!main.trim() || (!extras.length && !dash)) return { main: full, sub: '' };
     return { main: [main.trim(), ...feats].join(' '), sub: extras.join(' · ') };
@@ -1227,7 +1229,7 @@ function splitTitleParts(title) {
 const QUOTED_TITLE = /(?:^|[\s|ㅣ｜/])[‘'"“]([^’'"”]{1,60})[’'"”](?=$|[\s|ㅣ｜/,])/;
 
 // 커버 곡 표시는 남김: 긴 영상 제목을 곡명만 남기며 "【COVER】", "┃Cover by ~" 등이 지워졌으면 곡명 뒤에 "(Cover)"를 붙임
-const COVER_MARK = /\bcover(?:ed)?\b|커버|歌ってみた/i;
+const COVER_MARK = /\bcover(?:ed)?\b|커버|歌ってみた|불러\s*(?:보았|봤)/i;
 function displayTitle(title) {
     const raw = (title || '').trim();
     const base = songTitleOnly(raw);

@@ -526,7 +526,8 @@ async function resolveJapaneseTitle(koreanTitle, originalArtist) {
         for (const t of titles.slice(0, 10)) {
             if (!normalize(t).includes(nKo)) continue; // 한국어 제목이 함께 적힌 영상만 사용
             // "푸름과 여름(青と夏)"처럼 한국어 제목 바로 뒤 괄호 안의 일본어가 원제일 가능성이 가장 높음
-            const beside = t.match(besideKo)?.[1]?.trim();
+            // 괄호 안에 원곡 가수가 함께 적힌 경우는 원제 부분만 (예: "가짜 얼굴(偽顔 ; yama)" → 偽顔)
+            const beside = (t.match(besideKo)?.[1] || '').split(/\s*[;／/|｜:：,、]\s*|\s+[-–]\s+/).find(p => JP_CHARS.test(p))?.trim();
             if (beside && JP_CHARS.test(beside)) counts.set(beside, (counts.get(beside) || 0) + 3);
             for (const seg of new Set(t.match(JP_SEGMENTS) || [])) {
                 if (nArtist && normalize(seg) === nArtist) continue;
@@ -717,6 +718,7 @@ app.get('/lyrics', async (req, res) => {
     //   가사를 찾은 원곡의 가수가 있으면 그 이름, 없으면 제목에서 찾은 원곡 가수
     let originalArtistForDisplay = null;
     res.json = (body) => {
+        // originalArtist가 있으면 커버곡 (위젯은 제목에 커버 표시가 없어도 "원곡 가수 · Cover"로 표시)
         if (body && originalArtistForDisplay && body.originalArtist === undefined) body = { ...body, originalArtist: originalArtistForDisplay };
         if (lyricsCacheKey && body?.lyrics) cacheSet(lyricsResultCache, lyricsCacheKey, body);
         return sendJson(body);
@@ -817,7 +819,8 @@ app.get('/lyrics', async (req, res) => {
     // 유튜브 뮤직 제목에 한글이 있는 한국 곡이면 한국어 가사만 채택 (예: "LOVE SCENARIO (사랑을 했다)"
     //   → lrclib의 "LOVE SCENARIO / iKON" 결과 대부분이 곡명 표시 없는 일본어 버전 가사라 그쪽이 뽑히던 문제)
     //   커버곡·일본어 원제가 있는 곡(한국어 번역 제목의 일본 노래)은 제외
-    const isCover = /cover|커버|歌ってみた/i.test(title);
+    // "불러보았다"(歌ってみた의 한국어)도 커버 (예: "브레인 롯 (도쿄 마나카) | 불러보았다 (나나 드라이브)")
+    const isCover = /cover|커버|歌ってみた|불러\s*(?:보았|봤)/i.test(title);
     const koreanTitle = /[가-힣]/.test(title) && !/[ぁ-ゟァ-ヿ]/.test(title) && original.tracks.length === 0 && !isCover;
     const titleExpect = englishExpect || (koreanTitle ? 'ko' : null);
     if (englishTitle) {
@@ -958,6 +961,12 @@ app.get('/lyrics', async (req, res) => {
                 console.log(`[가사 검색] 📜 lrclib 가사 사용 (${bestMatch.trackName} / ${bestMatch.artistName})`);
                 // 커버 가수 이름으로 올라간 가사(예: Surges / 아카네 리제 AKANE LIZE)면 원곡 가수가 아니므로 제목에서 찾은 원곡 가수 그대로
                 if (isCover && bestMatch.artistName && !isPerformer(bestMatch.artistName)) originalArtistForDisplay = bestMatch.artistName;
+                // 제목에 커버 표시가 없어도, 찾은 가사의 가수가 제목에 적힌 다른 가수(채널 가수가 아님)면 커버로 봄
+                //   예: "곡명 (원곡 가수) / 채널 가수"인데 lrclib 가사가 원곡 가수 이름으로 등록된 경우
+                else if (!isCover && bestMatch.artistName && !isPerformer(bestMatch.artistName)
+                    && realOriginalArtists.some(a => { const n = normalize(a), m = normalize(bestMatch.artistName); return n.length >= 2 && (n === m || String(bestMatch.artistName).split(ARTIST_SPLIT).map(normalize).includes(n)); })) {
+                    originalArtistForDisplay = bestMatch.artistName;
+                }
                 return res.json({ lyrics: bestMatch.syncedLyrics, source: 'lrclib' });
             }
             // 길이가 다른 결과도 가사가 곡 안에 들어와야 함 (가사가 곡보다 길면 다른 버전)
