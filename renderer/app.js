@@ -575,10 +575,17 @@ function splitTitle(full, artist = '', originalArtist = '', artistPart = '') {
     }
     const extras = [], feats = [];
     let m;
+    const peeled = []; // 끝에서 떼어 낸 괄호 묶음 (제목 순서대로)
     while ((m = trailingBracketGroup(main))) {
-        if (TITLE_FEAT_GROUP.test(m.group)) feats.unshift(m.group);
-        else if (m.inner.trim()) extras.unshift(m.inner.trim());
+        peeled.unshift(m);
         main = m.rest;
+    }
+    // 프로듀싱(Prod.)이 함께 있으면 피처링도 부가 정보 줄에 같이 (예: "Prod. by 코드 쿤스트 · feat. 개코, 넉살 (Nucksal)")
+    //   피처링만 있으면 곡명 줄에 남김
+    const hasProd = peeled.some(g => /^\s*prod(?:uced)?\b\.?/i.test(g.inner));
+    for (const g of peeled) {
+        if (TITLE_FEAT_GROUP.test(g.group) && !hasProd) feats.push(g.group);
+        else if (g.inner.trim()) extras.push(g.inner.trim());
     }
     if (dashPart) extras.push(dashPart);
     // 서버가 원곡 가수를 알려 주면 커버곡 (채널 가수와 원곡 가수가 다름). 제목에 커버 표시가 없어도 "Cover"를 붙임
