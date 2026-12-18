@@ -333,6 +333,25 @@ function editDistance(a, b) {
     return d[a.length][b.length];
 }
 // kanaTitle이 가나로만 된 곡명이면 latinTitles 중 하나와 발음이 비슷해야 같은 곡. 가나만이 아니면(한자·한글 등) 판단하지 않음(true)
+// 한글 → 로마자 (발음 비교용으로 대략만). 예: 콧치노 켄토 → kotchinoketo
+const HANGUL_INITIAL = ['g', 'kk', 'n', 'd', 'tt', 'r', 'm', 'b', 'pp', 's', 'ss', '', 'j', 'jj', 'ch', 'k', 't', 'p', 'h'];
+const HANGUL_VOWEL = ['a', 'ae', 'ya', 'yae', 'eo', 'e', 'yeo', 'ye', 'o', 'wa', 'wae', 'oe', 'yo', 'u', 'wo', 'we', 'wi', 'yu', 'eu', 'ui', 'i'];
+const HANGUL_FINAL = ['', 'k', 'k', 'k', 'n', 'n', 'n', 't', 'l', 'k', 'm', 'l', 'l', 'l', 'p', 'l', 'm', 'p', 'p', 't', 't', 'ng', 't', 't', 'k', 't', 'p', 't'];
+function hangulToLatin(text) {
+    return [...text].map(c => {
+        const code = c.charCodeAt(0) - 0xAC00;
+        if (code < 0 || code > 11171) return /[a-z]/i.test(c) ? c : '';
+        return HANGUL_INITIAL[Math.floor(code / 588)] + HANGUL_VOWEL[Math.floor((code % 588) / 28)] + HANGUL_FINAL[code % 28];
+    }).join('');
+}
+// 한글 표기와 일본어 가나가 같은 이름을 적은 것인지 (예: 콧치노 켄토 ↔ こっちのけんと)
+function hangulSoundsLikeKana(hangul, kana) {
+    if (!/[가-힣]/.test(hangul) || !KANA_ONLY.test(kana)) return false;
+    const a = consonantSkeleton(hangulToLatin(hangul)), b = consonantSkeleton(kanaToRomaji(kana));
+    if (!a || !b) return false;
+    return 1 - editDistance(a, b) / Math.max(a.length, b.length) >= 0.6;
+}
+
 function kanaTitleSoundsLike(kanaTitle, latinTitles) {
     if (!KANA_ONLY.test(kanaTitle)) return true;
     const k = consonantSkeleton(kanaToRomaji(kanaTitle));
@@ -467,6 +486,16 @@ function parseOriginalSong(title, performer = '') {
         }
         // "[米津玄師 / 요네즈 켄시]"처럼 같은 가수를 표기만 달리해 나열한 경우 → 가수만
         const names = g.split(/\s+[\/／]\s+/).map(s => s.trim()).filter(Boolean);
+        //   두 이름이 같은 문자(예: 둘 다 일본어)면 다른 표기가 아니라 "곡명 / 가수" (예: "[はいよろこんで / こっちのけんと]")
+        const scriptKey = (t) => [/[가-힣]/, /[ぁ-ゟァ-ヿ一-龥]/, /[a-zA-Z]/].map(re => Number(re.test(t))).join('');
+        const sameScript = names.length === 2 && scriptKey(names[0]) === scriptKey(names[1]);
+        if (sameScript && !/\s[-–]\s|[:：]/.test(g)) {
+            //   보통 앞이 곡명, 뒤가 가수 (예: "[革命道中 / アイナ・ジ・エンド]", "[ノンブレス・オブリージュ / ピノキオピー]")
+            add(tracks, names[0]);
+            add(artists, names[1]);
+            artistOnly.add(names[1]);
+            continue;
+        }
         if (names.length >= 2 && !/\s[-–]\s|[:：]/.test(g)) {
             names.forEach(n => { add(artists, n); artistOnly.add(n); });
             continue;
@@ -501,7 +530,7 @@ function parseOriginalSong(title, performer = '') {
 
     // 다른 후보에 포함된 조각은 뺌 (예: "Alice in 冷凍庫"가 있으면 "冷凍庫"는 제외)
     const finalTracks = tracks.filter(t => JP_CHARS.test(t) && !artistOnly.has(t) && !tracks.some(o => o !== t && o.includes(t)));
-    return { tracks: finalTracks, artists, titles: titles.filter(t => !finalTracks.includes(t)) };
+    return { tracks: finalTracks, artists, titles: titles.filter(t => !finalTracks.includes(t)), dashParts: outsideParts.length === 2 ? outsideParts : [] };
 }
 
 // 제목에 원제가 없을 때(예: "푸름과 여름"): 유튜브 검색 결과 제목들에 함께 적힌 일본어 원제 중 가장 많이 나온 것을 사용
@@ -600,14 +629,23 @@ function isRomanizedKorean(lyrics) {
     return words.filter(w => RR.test(w)).length / words.length >= 0.15;
 }
 
+// 한 줄에 원문과 영어 번역을 함께 적은 가사인지 (예: "グレーな気持ちが 宙ぶらりん^My gray mood is left hanging in limbo")
+//   한국어·일본어·중국어 원문 뒤에 ^, ｜, " / " 같은 구분자와 영어가 이어지는 줄이 3분의 1 이상이면 번역이 섞인 가사
+function hasInlineTranslation(lyrics) {
+    const lines = (lyrics || '').split('\n').map(l => l.replace(/^\s*(\[[^\]]*\]\s*)+/, '').trim()).filter(l => /[가-힣ぁ-ゟァ-ヿ一-龥]/.test(l));
+    if (lines.length < 6) return false;
+    const MIXED = /[가-힣ぁ-ゟァ-ヿ一-龥][^\^｜]*?(?:\s*[\^｜]\s*|\s+\/\s+)[^가-힣ぁ-ゟァ-ヿ一-龥]*[a-zA-Z]{2,}[^가-힣ぁ-ゟァ-ヿ一-龥]*$/;
+    return lines.filter(l => MIXED.test(l)).length / lines.length >= 0.34;
+}
+
 // lrclib은 과부하(503 ServerOverloaded)나 요청 제한(429)이 수시로 발생하므로 간격을 늘려가며 최대 3번 재시도
 const LRCLIB_RETRY_DELAYS = [1000, 2000, 4000];
 async function searchLrclib(params) {
     for (let attempt = 0; ; attempt++) {
         try {
             const { data } = await axios.get('https://lrclib.net/api/search', { params, timeout: 5000 });
-            // 훼손된 가사, 한국어를 로마자로 적은 가사는 후보에서 뺌
-            return (data || []).filter(r => !isVandalizedLyrics(r.syncedLyrics) && !isRomanizedKorean(r.syncedLyrics));
+            // 훼손된 가사, 한국어를 로마자로 적은 가사, 원문 옆에 영어 번역을 붙인 가사는 후보에서 뺌
+            return (data || []).filter(r => !isVandalizedLyrics(r.syncedLyrics) && !isRomanizedKorean(r.syncedLyrics) && !hasInlineTranslation(r.syncedLyrics));
         } catch (e) {
             const status = e.response?.status;
             if (attempt < LRCLIB_RETRY_DELAYS.length && (status === 503 || status === 429)) {
@@ -692,7 +730,7 @@ async function searchExtraProvider({ provider }, queries, accept, byDuration, ex
             if (!track?.synced) continue;
             const lyrics = cleanProviderLyrics(track.synced, c.name, c.artist);
             if (lyrics.split('\n').filter(l => LRC_TIMED_LINE.test(l)).length < 3) continue; // 싱크 줄이 거의 없으면 제외
-            if (isVandalizedLyrics(lyrics) || isRomanizedKorean(lyrics)) continue;
+            if (isVandalizedLyrics(lyrics) || isRomanizedKorean(lyrics) || hasInlineTranslation(lyrics)) continue;
             if (expectLang && !lyricsLangIs(lyrics, expectLang)) continue;
             if (verifyLyrics && !verifyLyrics(c, lyrics)) continue;
             return { lyrics, match: c };
@@ -704,6 +742,23 @@ async function searchExtraProvider({ provider }, queries, accept, byDuration, ex
 // ─── 🚨 가사 Fetch (스마트 필터 및 커버 지원) ─────────────────
 // 찾은 가사를 영상별로 잠시 보관 (다음 곡을 미리 찾아 두면 곡이 바뀌었을 때 바로 돌려줌)
 const lyricsResultCache = new Map();
+
+// 제목만 보고 바로 판단한 커버곡 정보 (가사 검색은 몇 초 걸리므로, 그 전에도 전체화면 제목을 바르게 나누려고 사용)
+//   가사를 찾으면 /lyrics 응답의 originalArtist / titleArtistPart가 이 값을 대신함
+app.get('/title-info', (req, res) => {
+    const title = String(req.query.title || ''), artist = String(req.query.artist || '');
+    if (!/cover|커버|歌ってみた|불러\s*(?:보았|봤)/i.test(title)) return res.json({});
+    const original = parseOriginalSong(title, artist);
+    const performer = nameVariants(artist);
+    const isPerformer = (a) => { const n = normalize(a); return !!n && performer.some(p => p.includes(n) || n.includes(p)); };
+    const candidates = original.artists.filter(a => !original.tracks.includes(a) && !original.titles.includes(a) && !isPerformer(a));
+    // 후보가 여럿이면(예: "(全方向美少女 / noa)"는 곡명과 가수가 섞임) 가사 검색 결과를 기다림
+    const originalArtist = candidates.length === 1 ? candidates[0] : null;
+    const titleArtistPart = originalArtist
+        ? original.dashParts.find(p => normalize(p) === normalize(originalArtist) || hangulSoundsLikeKana(p, originalArtist)) || null
+        : null;
+    res.json({ originalArtist, titleArtistPart });
+});
 
 app.get('/lyrics', async (req, res) => {
     const { title = '', artist, album, videoId } = req.query;
@@ -719,7 +774,12 @@ app.get('/lyrics', async (req, res) => {
     let originalArtistForDisplay = null;
     res.json = (body) => {
         // originalArtist가 있으면 커버곡 (위젯은 제목에 커버 표시가 없어도 "원곡 가수 · Cover"로 표시)
-        if (body && originalArtistForDisplay && body.originalArtist === undefined) body = { ...body, originalArtist: originalArtistForDisplay };
+        if (body && originalArtistForDisplay && body.originalArtist === undefined) {
+            body = { ...body, originalArtist: originalArtistForDisplay };
+            // "콧치노 켄토 - 네, 기꺼이"처럼 " - " 한쪽이 원곡 가수의 한국어 표기면 알려 줌 (위젯이 다른 쪽을 곡명으로 표시)
+            const part = original.dashParts.find(p => normalize(p) === normalize(originalArtistForDisplay) || hangulSoundsLikeKana(p, originalArtistForDisplay));
+            if (part) body.titleArtistPart = part;
+        }
         if (lyricsCacheKey && body?.lyrics) cacheSet(lyricsResultCache, lyricsCacheKey, body);
         return sendJson(body);
     };

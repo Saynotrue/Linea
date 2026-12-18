@@ -537,11 +537,16 @@ const TITLE_FEAT_GROUP = /^[(\[（【]\s*(?:feat|ft|featuring|with)\b/i;
 // originalArtist: 커버곡의 원곡 가수 (서버가 알려 줌). 부가 정보가 "Cover"뿐이면 "원곡 가수 · Cover"로
 //   (예: "HELP!! [Kobo Kanaeru] / 시즈키 토아 Cover" → "HELP!!" / "Kobo Kanaeru · Cover".
 //    "가짜 얼굴(yama) (Cover)"처럼 제목에 이미 원곡 가수가 남아 있으면 그대로 "yama · Cover")
-function splitTitle(full, artist = '', originalArtist = '') {
+// artistPart: " - " 한쪽이 원곡 가수의 한국어 표기일 때 그 부분 (서버가 알려 줌. 예: "콧치노 켄토 - 네, 기꺼이"의 콧치노 켄토)
+function splitTitle(full, artist = '', originalArtist = '', artistPart = '') {
     let main = full.trim();
     let dashPart = '';
     const dash = main.match(/^(.+?)\s+[-–—]\s+(.+)$/);
-    if (dash) {
+    if (dash && artistPart && dash[1].trim() === artistPart.trim()) {
+        main = dash[2]; // 원곡 가수 이름은 부가 정보 줄에 originalArtist로 나옴
+    } else if (dash && artistPart && dash[2].trim().startsWith(artistPart.trim())) {
+        main = dash[1] + dash[2].trim().slice(artistPart.trim().length); // 뒤에 붙은 "(Cover)" 등은 남김
+    } else if (dash) {
         const norm = t => t.toLowerCase().replace(/[\s.]+/g, '');
         const a = norm(artist);
         // 가수 이름 표기별 조각 (예: "아오쿠모 린 AOKUMO RIN" → 아오쿠모린 / aokumorin)
@@ -572,21 +577,29 @@ function splitTitle(full, artist = '', originalArtist = '') {
     return { main: [main.trim(), ...feats].join(' '), sub: extras.join(' · ') };
 }
 // 곡 제목을 넣을 때는 이 함수로 (전체제목을 기억해 두고, 전체화면이면 나눠서 보여 줌)
-function setTitleText(full, artist = '', keepOriginalArtist = false) {
+function setTitleText(full, artist = '', keepOriginalArtist = false, rawTitle = full) {
     const el = document.getElementById('title');
     if (!el) return;
     el.__fullTitle = full;
     el.__titleArtist = artist;
-    if (!keepOriginalArtist) el.__originalArtist = null; // 새 곡: 가사를 받으면 서버가 알려 줌 (setTitleOriginalArtist)
+    if (!keepOriginalArtist) {
+        // 새 곡: 제목만 보고 먼저 판단한 값을 바로 받고, 가사를 받으면 서버가 다시 알려 줌 (setTitleOriginalArtist)
+        el.__originalArtist = null; el.__titleArtistPart = null;
+        fetch(`http://127.0.0.1:8888/title-info?title=${encodeURIComponent(rawTitle)}&artist=${encodeURIComponent(artist)}`)
+            .then(r => r.json())
+            .then(info => { if (el.__fullTitle === full && !el.__originalArtist && info.originalArtist) setTitleOriginalArtist(info.originalArtist, info.titleArtistPart); })
+            .catch(() => { });
+    }
     el.__shownSplit = null;
     el.textContent = full;
     fitTitle();
 }
 // 커버곡의 원곡 가수 (가사 응답에 함께 옴). 바뀌었을 때만 제목을 다시 그림
-function setTitleOriginalArtist(name) {
+function setTitleOriginalArtist(name, artistPart = null) {
     const el = document.getElementById('title');
-    if (!el || (el.__originalArtist || null) === (name || null)) return;
+    if (!el || ((el.__originalArtist || null) === (name || null) && (el.__titleArtistPart || null) === (artistPart || null))) return;
     el.__originalArtist = name || null;
+    el.__titleArtistPart = artistPart || null;
     el.__shownSplit = null;
     fitTitle();
 }
@@ -595,7 +608,7 @@ function renderTitleParts(el) {
     const full = el.__fullTitle ?? el.textContent;
     if (document.body.classList.contains('fullscreen-mode')) {
         if (el.__shownSplit === full) return;
-        const { main, sub } = splitTitle(full, el.__titleArtist, el.__originalArtist);
+        const { main, sub } = splitTitle(full, el.__titleArtist, el.__originalArtist, el.__titleArtistPart);
         el.textContent = main;
         if (sub) {
             const subEl = document.createElement('span');
@@ -1178,7 +1191,7 @@ async function fetchLyrics(title, artist, album, videoId = null, retryCount = 0)
 
         const res = await fetch(url).then(r => r.json());
         if (title !== lastTitle || artist !== lastArtist) return;
-        setTitleOriginalArtist(res.originalArtist);
+        setTitleOriginalArtist(res.originalArtist, res.titleArtistPart);
 
         currentLyrics = res.lyrics ? parseLRC(res.lyrics) : [];
         if (currentLyrics.length > 0) {
@@ -2011,7 +2024,7 @@ async function syncWithServer() {
                 await new Promise(r => setTimeout(r, 400));
 
                 shownTitle = track.title;
-                setTitleText(displayTitle(track.title), track.artist);
+                setTitleText(displayTitle(track.title), track.artist, false, track.title);
                 document.getElementById('artist').textContent = track.artist || 'Unknown Artist';
                 const lpTitle = document.getElementById('lp-widget-title');
                 const lpArtist = document.getElementById('lp-widget-artist');
