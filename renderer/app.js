@@ -537,6 +537,23 @@ const TITLE_FEAT_GROUP = /^[(\[（【]\s*(?:feat|ft|featuring|with)\b/i;
 // originalArtist: 커버곡의 원곡 가수 (서버가 알려 줌). 부가 정보가 "Cover"뿐이면 "원곡 가수 · Cover"로
 //   (예: "HELP!! [Kobo Kanaeru] / 시즈키 토아 Cover" → "HELP!!" / "Kobo Kanaeru · Cover".
 //    "가짜 얼굴(yama) (Cover)"처럼 제목에 이미 원곡 가수가 남아 있으면 그대로 "yama · Cover")
+// 제목 끝의 괄호 묶음 하나 (안에 괄호가 또 있어도 됨. 예: "(feat. 개코, 넉살 (Nucksal))")
+//   앞에 곡명이 남아 있을 때만 (제목 전체가 괄호면 null)
+function trailingBracketGroup(text) {
+    const t = text.trimEnd();
+    const OPEN = '([（【', CLOSE = ')]）】';
+    if (!CLOSE.includes(t.slice(-1))) return null;
+    let depth = 0;
+    for (let i = t.length - 1; i >= 0; i--) {
+        if (CLOSE.includes(t[i])) depth++;
+        else if (OPEN.includes(t[i]) && --depth === 0) {
+            const rest = t.slice(0, i).trimEnd();
+            if (!rest) return null;
+            return { rest, group: t.slice(i), inner: t.slice(i + 1, -1) };
+        }
+    }
+    return null;
+}
 // artistPart: " - " 한쪽이 원곡 가수의 한국어 표기일 때 그 부분 (서버가 알려 줌. 예: "콧치노 켄토 - 네, 기꺼이"의 콧치노 켄토)
 function splitTitle(full, artist = '', originalArtist = '', artistPart = '') {
     let main = full.trim();
@@ -558,10 +575,10 @@ function splitTitle(full, artist = '', originalArtist = '', artistPart = '') {
     }
     const extras = [], feats = [];
     let m;
-    while ((m = main.match(/^(.*\S)\s*([(\[（【]([^()\[\]（）【】]*)[)\]）】])$/))) {
-        if (TITLE_FEAT_GROUP.test(m[2])) feats.unshift(m[2]);
-        else if (m[3].trim()) extras.unshift(m[3].trim());
-        main = m[1];
+    while ((m = trailingBracketGroup(main))) {
+        if (TITLE_FEAT_GROUP.test(m.group)) feats.unshift(m.group);
+        else if (m.inner.trim()) extras.unshift(m.inner.trim());
+        main = m.rest;
     }
     if (dashPart) extras.push(dashPart);
     // 서버가 원곡 가수를 알려 주면 커버곡 (채널 가수와 원곡 가수가 다름). 제목에 커버 표시가 없어도 "Cover"를 붙임
