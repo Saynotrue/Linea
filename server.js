@@ -414,7 +414,7 @@ function splitTitleParts(title) {
     const parts = [];
     let start = 0;
     // " / "처럼 양쪽에 공백이 있거나, "가짜 얼굴(yama) /하나코 나나 COVER"처럼 한쪽에만 있어도 구분선 ("AC/DC"처럼 붙은 /는 아님)
-    for (const m of masked.matchAll(/\s+(?:\/\/?|[|｜])\s*|\s*(?:\/\/?|[|｜])\s+|\s*[ㅣ┃│]\s*/g)) {
+    for (const m of masked.matchAll(/\s+(?:\/\/?|[|｜])\s*|\s*(?:\/\/?|[|｜])\s+|\s*[ㅣ┃│]\s*|\s+l\s+(?=\S)/g)) {
         parts.push(title.slice(start, m.index));
         start = m.index + m[0].length;
     }
@@ -570,6 +570,44 @@ async function resolveJapaneseTitle(koreanTitle, originalArtist) {
         console.error('[가사 검색] 원제 검색 오류:', err.message);
         return null;
     }
+}
+
+// 커버곡인데 제목에 원곡 가수가 없을 때 (예: "팝핀 캔디☆피버! [Poppin' Candy☆Fever!] l 아야츠노 유니 x 사키하네 후야 Cover")
+//   원제·영어 제목으로 lrclib을 검색해, 곡명이 같은 결과에 가장 많이 나온 첫 번째 가수를 원곡 가수로 봄
+//   (부가 정보 표시용. 커버는 다른 언어로 부르는 경우도 있어 가사 선택에는 쓰지 않음)
+const originalArtistCache = new Map();
+async function lookupOriginalArtist(names, koreanTitle, isPerformer) {
+    const key = [...names, koreanTitle].join('|');
+    if (originalArtistCache.has(key)) return originalArtistCache.get(key);
+    const queries = [...names];
+    if (koreanTitle && !queries.some(n => JP_CHARS.test(n))) {
+        const jp = await resolveJapaneseTitle(koreanTitle, '');
+        if (jp) queries.push(jp);
+    }
+    const counts = new Map(), display = new Map();
+    await Promise.all([...new Set(queries)].slice(0, 3).map(async (q) => {
+        const nq = normalize(q);
+        if (nq.length < 2) return;
+        const all = await searchLrclib({ track_name: q }).catch(() => []);
+        // 싱크 가사가 있는 결과를 우선 (게임 유닛 등의 커버 음원은 가사 없이 등록된 경우가 많음. 예: MORE MORE JUMP!)
+        const synced = all.filter(r => r.syncedLyrics);
+        for (const r of synced.length ? synced : all) {
+            const nt = normalize(r.trackName);
+            if (!nt || !(nt.includes(nq) || nq.includes(nt))) continue;
+            const first = String(r.artistName || '').split(/\s*[\/&,、;×]\s*|\s+(?:x|feat\.?|ft\.?|with)\s+|[()（）]/i)[0].trim();
+            // 같은 가수의 가나/로마자 표기는 하나로 셈 (예: キノシタ ↔ kinoshita)
+            const n = normalize(KANA_ONLY.test(first) ? kanaToRomaji(first) : first);
+            if (!n || isPerformer(first)) continue;
+            counts.set(n, (counts.get(n) || 0) + 1);
+            if (!display.has(n)) display.set(n, first);
+        }
+    }));
+    // 2건 이상이고 다른 가수보다 확실히 많을 때만
+    const [top, second] = [...counts].sort((a, b) => b[1] - a[1]);
+    const result = top && top[1] >= 2 && (!second || top[1] > second[1]) ? display.get(top[0]) : null;
+    if (result) console.log(`[가사 검색] 🎤 원곡 가수 확인: ${[...new Set(queries)].join(' / ')} → ${result}`);
+    cacheSet(originalArtistCache, key, result);
+    return result;
 }
 
 // 유튜브 뮤직의 영어 표기 곡 정보 (예: 멸종위기사랑 / 이찬혁 → Endangered Love / LEE CHANHYUK)
@@ -772,7 +810,13 @@ app.get('/lyrics', async (req, res) => {
     // 커버 영상이면 원곡 가수도 함께 알려 줌 (위젯이 전체화면 제목 아래에 "원곡 가수 · Cover"로 표시)
     //   가사를 찾은 원곡의 가수가 있으면 그 이름, 없으면 제목에서 찾은 원곡 가수
     let originalArtistForDisplay = null;
+    let originalArtistLookup = null; // 제목에 원곡 가수가 없는 커버곡: lrclib에서 찾는 중인 원곡 가수
     res.json = (body) => {
+        if (body && !originalArtistForDisplay && originalArtistLookup) {
+            const lookup = originalArtistLookup;
+            originalArtistLookup = null;
+            return lookup.then(name => { if (name) originalArtistForDisplay = name; }, () => { }).then(() => res.json(body));
+        }
         // originalArtist가 있으면 커버곡 (위젯은 제목에 커버 표시가 없어도 "원곡 가수 · Cover"로 표시)
         if (body && originalArtistForDisplay && body.originalArtist === undefined) {
             body = { ...body, originalArtist: originalArtistForDisplay };
@@ -966,6 +1010,16 @@ app.get('/lyrics', async (req, res) => {
     const performerNames = [cleanArtist, artist || '', ...coverArtists].map(normalize).filter(n => n.length >= 2);
     const isPerformer = (a) => { const n = normalize(a); return !!n && performerNames.some(p => p.includes(n) || n.includes(p)); };
     if (isCover) originalArtistForDisplay = realOriginalArtists.find(a => !isPerformer(a)) || null;
+    if (isCover && !originalArtistForDisplay) {
+        // 원제(일본어)·괄호 안 영어 제목(예: "[Poppin' Candy☆Fever!]")·유튜브 뮤직 영어 제목으로 원곡 가수를 찾음
+        const songPart = splitTitleParts(title)[0] || '';
+        const latinGroups = [...songPart.matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => m[1].trim())
+            .filter(g => /[a-zA-Z]{2}/.test(g) && !/[가-힣]/.test(g) && !isPerformer(g)
+                && !/\b(cover|ver|version|official|m\/?v|live|prod|feat|ft|remix|edit|lyrics?|full|short|tv\s*size)\b/i.test(g));
+        originalArtistLookup = lookupOriginalArtist([...original.tracks, ...latinGroups, englishTitle || ''].filter(Boolean),
+            /[가-힣]/.test(cleanTitle) ? cleanTitle : '', isPerformer);
+        originalArtistLookup.catch(() => { });
+    }
     const originalArtistScripts = [...new Set(realOriginalArtists.filter(a => !isPerformer(a)).flatMap(a => [...scriptsOf(a)]))].filter(sc => sc !== 'latin');
     // 가사가 원곡 가수 이름의 문자(한글/일본어)로 '주로' 쓰였는지 (몇 글자 섞인 것만으로는 인정하지 않음)
     //   예: phony / ツミキ 커버에 Will Stetson의 영어 커버 가사가 붙던 문제 (영어 가사에 "パラッダ" 몇 글자가 있어 통과)

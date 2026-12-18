@@ -1246,7 +1246,7 @@ function splitTitleParts(title) {
     const parts = [];
     let start = 0;
     // " / "처럼 양쪽에 공백이 있거나, "가짜 얼굴(yama) /하나코 나나 COVER"처럼 한쪽에만 있어도 구분선 ("AC/DC"처럼 붙은 /는 아님)
-    for (const m of masked.matchAll(/\s+(?:\/\/?|[|｜])\s*|\s*(?:\/\/?|[|｜])\s+|\s*[ㅣ┃│]\s*/g)) {
+    for (const m of masked.matchAll(/\s+(?:\/\/?|[|｜])\s*|\s*(?:\/\/?|[|｜])\s+|\s*[ㅣ┃│]\s*|\s+l\s+(?=\S)/g)) {
         parts.push(title.slice(start, m.index));
         start = m.index + m[0].length;
     }
