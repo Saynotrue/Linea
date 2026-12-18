@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linea Connector (YouTube Music)
 // @namespace    http://tampermonkey.net/
-// @version      9.9
+// @version      10.0
 // @author       You
 // @match        https://music.youtube.com/*
 // @match        https://www.youtube.com/embed/*
@@ -15,7 +15,7 @@
     'use strict';
 
     // 위젯에 알려 주는 스크립트 버전 (위 @version과 같게). 오래됐으면 위젯이 업데이트를 안내함
-    const SCRIPT_VERSION = '9.9';
+    const SCRIPT_VERSION = '10.0';
     // Linea Connector 확장 프로그램은 이 파일 앞에 LINEA_CONNECTOR = true를 붙여 씀 (linea-connector/sync.js)
     const SCRIPT_HOST = typeof LINEA_CONNECTOR !== 'undefined' && LINEA_CONNECTOR ? 'connector' : 'tampermonkey';
 
@@ -262,10 +262,17 @@
         if (!t || /\b(?:feat|ft|featuring)\b/i.test(t)) return title;
         for (const o of others) {
             const s = (o || '').trim();
-            // 다른 곡 제목(곡이 막 바뀌는 중, "Love"와 "Lovers")은 쓰지 않음
-            if (!s.toLowerCase().startsWith(t.toLowerCase()) || !/^[\s(\[（]/.test(s.slice(t.length))) continue;
-            const f = featPart(s.slice(t.length)).trim();
-            if (f) return `${t} ${f}`;
+            // 재생 바 제목이 "영어 제목 - 원어 제목 (feat. ~)"이면 " - " 뒤에서도 찾음
+            //   예: "The Roots (Prod. GroovyRoom) - 뿌리 (Prod. GroovyRoom) (feat. 저스디스, 그루비룸 (GroovyRoom))"
+            const lower = s.toLowerCase(), key = t.toLowerCase();
+            for (let at = lower.indexOf(key); at >= 0; at = lower.indexOf(key, at + 1)) {
+                if (at > 0 && !/\s[-–—]\s*$/.test(s.slice(0, at))) continue;
+                // 다른 곡 제목(곡이 막 바뀌는 중, "Love"와 "Lovers")은 쓰지 않음
+                const after = s.slice(at + t.length);
+                if (after && !/^[\s(\[（]/.test(after)) continue;
+                const f = featPart(after).trim();
+                if (f) return `${t} ${f}`;
+            }
         }
         return title;
     }
