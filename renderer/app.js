@@ -354,6 +354,7 @@ function applyGradient(imgEl) {
         if (lpMode) lpMode.style.background = 'rgba(15, 15, 15, 0.95)';
         if (titleEl) titleEl.style.color = '#fff';
         if (artistEl) artistEl.style.color = 'rgba(255,255,255,0.5)';
+        if (titleEl) titleEl.style.setProperty('--title-sub-color', 'rgba(255,255,255,0.5)'); // 부가 정보 줄 = 가수 이름 색
         return;
     }
 
@@ -361,6 +362,7 @@ function applyGradient(imgEl) {
         if (bar) { bar.style.background = 'rgba(255, 255, 255, 0.07)'; bar.style.backdropFilter = 'blur(40px) saturate(180%)'; }
         if (titleEl) titleEl.style.color = '#fff';
         if (artistEl) artistEl.style.color = 'rgba(255,255,255,0.5)';
+        if (titleEl) titleEl.style.setProperty('--title-sub-color', 'rgba(255,255,255,0.5)'); // 부가 정보 줄 = 가수 이름 색
         return;
     }
 
@@ -381,6 +383,7 @@ function applyGradient(imgEl) {
 
     if (titleEl) titleEl.style.color = isLight ? '#000' : '#fff';
     if (artistEl) artistEl.style.color = isLight ? 'rgba(0,0,0,0.6)' : 'rgba(255,255,255,0.5)';
+    if (titleEl) titleEl.style.setProperty('--title-sub-color', isLight ? 'rgba(0,0,0,0.6)' : 'rgba(255,255,255,0.5)'); // 부가 정보 줄 = 가수 이름 색
 
     if (isLight) {
         document.documentElement.style.setProperty('--ui-primary', '#000000');
@@ -524,14 +527,101 @@ function refitLyricLines() {
     LYRIC_SLOT_IDS.forEach(id => { const el = document.getElementById(id); if (el) fitLyricLine(el); });
 }
 
+// 전체화면 곡 제목은 곡명과 부가 정보를 나눠, 부가 정보는 곡명 아래 작은 글씨로 (바·LP 모드는 한 줄 그대로)
+//   부가 정보: 제목 "끝에" 붙은 괄호 (Movie Edit), (from ~), [Remastered] 와 " - " 뒤 부분
+//   가운데 괄호는 곡명의 일부일 수 있어 그대로 (예: 運命(サダメ)とは). 피처링 "(feat. ~)", "(with ~)"는 곡명 줄에 남김
+//   예: "Only Us (from the VALORANT Short Film)" → "Only Us" / "from the VALORANT Short Film"
+//       "愛にできることはまだあるかい (Movie edit) - Is There Still …" → "愛にできることはまだあるかい" / "Movie edit · Is There Still …"
+//   " - " 앞이 가수 이름이면("가수 - 곡명" 형태 영상 제목) 뒤쪽이 곡명
+const TITLE_FEAT_GROUP = /^[(\[（【]\s*(?:feat|ft|featuring|with)\b/i;
+// originalArtist: 커버곡의 원곡 가수 (서버가 알려 줌). 부가 정보가 "Cover"뿐이면 "원곡 가수 · Cover"로
+//   (예: "HELP!! [Kobo Kanaeru] / 시즈키 토아 Cover" → "HELP!!" / "Kobo Kanaeru · Cover".
+//    "가짜 얼굴(yama) (Cover)"처럼 제목에 이미 원곡 가수가 남아 있으면 그대로 "yama · Cover")
+function splitTitle(full, artist = '', originalArtist = '') {
+    let main = full.trim();
+    let dashPart = '';
+    const dash = main.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (dash) {
+        const norm = t => t.toLowerCase().replace(/[\s.]+/g, '');
+        const a = norm(artist);
+        // 가수 이름 표기별 조각 (예: "아오쿠모 린 AOKUMO RIN" → 아오쿠모린 / aokumorin)
+        //   "네리사 레이븐크로프트 x 아오쿠모 린 - Dynamite"처럼 앞쪽에 가수 이름이 들어 있어도 가수 부분으로 봄
+        const variants = (artist.match(/[a-zA-Z][a-zA-Z0-9 .'&_-]*|[가-힣][가-힣 ]*|[ぁ-ゟァ-ヿ一-龥][ぁ-ゟァ-ヿ一-龥ー・ ]*/g) || []).map(norm).filter(v => v.length >= 2);
+        const left = norm(dash[1]);
+        if (a && (left === a || a.includes(left) || variants.some(v => left.includes(v)))) main = dash[2];
+        else { main = dash[1]; dashPart = dash[2]; }
+    }
+    const extras = [], feats = [];
+    let m;
+    while ((m = main.match(/^(.*\S)\s*([(\[（【]([^()\[\]（）【】]*)[)\]）】])$/))) {
+        if (TITLE_FEAT_GROUP.test(m[2])) feats.unshift(m[2]);
+        else if (m[3].trim()) extras.unshift(m[3].trim());
+        main = m[1];
+    }
+    if (dashPart) extras.push(dashPart);
+    if (originalArtist && extras.some(e => /^cover$/i.test(e))) {
+        // "(全方向美少女 / noa)"처럼 원곡자가 든 괄호는 원곡자 이름만 (곡명은 이미 위에 있음)
+        const n = t => t.toLowerCase().replace(/\s+/g, '');
+        const at = extras.findIndex(e => n(e).includes(n(originalArtist)));
+        if (at >= 0) extras[at] = originalArtist;
+        else if (extras.length === 1) extras.unshift(originalArtist);
+    }
+    if (!main.trim() || (!extras.length && !dash)) return { main: full, sub: '' };
+    return { main: [main.trim(), ...feats].join(' '), sub: extras.join(' · ') };
+}
+// 곡 제목을 넣을 때는 이 함수로 (전체제목을 기억해 두고, 전체화면이면 나눠서 보여 줌)
+function setTitleText(full, artist = '', keepOriginalArtist = false) {
+    const el = document.getElementById('title');
+    if (!el) return;
+    el.__fullTitle = full;
+    el.__titleArtist = artist;
+    if (!keepOriginalArtist) el.__originalArtist = null; // 새 곡: 가사를 받으면 서버가 알려 줌 (setTitleOriginalArtist)
+    el.__shownSplit = null;
+    el.textContent = full;
+    fitTitle();
+}
+// 커버곡의 원곡 가수 (가사 응답에 함께 옴). 바뀌었을 때만 제목을 다시 그림
+function setTitleOriginalArtist(name) {
+    const el = document.getElementById('title');
+    if (!el || (el.__originalArtist || null) === (name || null)) return;
+    el.__originalArtist = name || null;
+    el.__shownSplit = null;
+    fitTitle();
+}
+// 지금 모드에 맞게 제목 내용을 채움: 전체화면이면 곡명 + 부가 정보 줄, 아니면 전체 제목 한 줄
+function renderTitleParts(el) {
+    const full = el.__fullTitle ?? el.textContent;
+    if (document.body.classList.contains('fullscreen-mode')) {
+        if (el.__shownSplit === full) return;
+        const { main, sub } = splitTitle(full, el.__titleArtist, el.__originalArtist);
+        el.textContent = main;
+        if (sub) {
+            const subEl = document.createElement('span');
+            subEl.className = 'title-sub';
+            subEl.textContent = sub;
+            el.appendChild(subEl);
+            watchMarquee(subEl); // 넘치면 가수 이름처럼 좌우로 흐름
+        }
+        el.__fullTitle = full;
+        el.__shownSplit = full;
+    } else if (el.__shownSplit != null) {
+        el.textContent = full;
+        el.__shownSplit = null;
+    }
+}
+
 // 전체화면 곡 제목: 곡 정보 폭을 넘으면 글자를 줄여 한 줄로. 단 원래 크기의 TITLE_MIN_RATIO까지만 줄이고,
-//   그보다 길면(유튜브 커버 영상 제목 등) 그 크기로 두 줄에 나눔. 두 줄도 넘치면 끝을 …로
-//   (끝없이 줄이면 긴 제목이 가사보다 훨씬 작은 글씨가 됨. 아래 버튼들은 곡 정보 높이(--ti-h)만큼 따라 내려감)
+//   그보다 길면(유튜브 커버 영상 제목 등) 그 크기로 필요한 만큼 여러 줄에 나눠 전부 보여 줌 (말줄임·흘림 없이)
+//   (끝없이 줄이면 긴 제목이 가사보다 훨씬 작은 글씨가 됨. 아래 버튼들은 곡 정보 높이(--ti-h)만큼 따라 내려감.
+//    예전에는 두 줄까지만 보여 주고 넘치면 …로 잘랐음)
 const TITLE_MIN_RATIO = 0.75;
 const TITLE_WRAP_PROPS = ['font-size', 'white-space', 'display', 'overflow', '-webkit-line-clamp', '-webkit-box-orient', 'text-wrap', 'word-break', 'overflow-wrap'];
 function fitTitle() {
     const el = document.getElementById('title');
     if (!el) return;
+    // 바 모드에서 흐르던 제목이면 먼저 원래 글자로 (감싼 span이 있으면 여러 줄로 나뉘지 않음)
+    if (document.body.classList.contains('fullscreen-mode') && el.__marqueeInner) unwrapMarquee(el);
+    renderTitleParts(el);
     TITLE_WRAP_PROPS.forEach(p => el.style.removeProperty(p));
     if (!document.body.classList.contains('fullscreen-mode') || !el.clientWidth) return;
     const overflow = el.scrollWidth / el.clientWidth;
@@ -541,14 +631,119 @@ function fitTitle() {
         el.style.setProperty('font-size', `${Math.floor(base / overflow * 10) / 10}px`, 'important');
         return;
     }
+    // 줄 길이를 비슷하게 맞춰(balance) 나누고, 한국어는 단어 중간에서 끊지 않음 (아주 긴 단어만 어디서든 끊음)
     const wrap = {
         'font-size': `${Math.floor(base * TITLE_MIN_RATIO * 10) / 10}px`,
-        'white-space': 'normal', display: '-webkit-box', overflow: 'hidden',
-        '-webkit-line-clamp': '2', '-webkit-box-orient': 'vertical',
-        'text-wrap': 'balance', 'word-break': 'keep-all', 'overflow-wrap': 'anywhere',
+        'white-space': 'normal', 'text-wrap': 'balance', 'word-break': 'keep-all', 'overflow-wrap': 'anywhere',
     };
     for (const [k, v] of Object.entries(wrap)) el.style.setProperty(k, v, 'important');
 }
+
+// 넘쳐서 잘리는 글자(곡 제목·가수, LP 위젯의 제목·가수·가사): 말줄임(…) 대신 Bar 가사처럼 좌우로 천천히 흘려 전체를 보여 줌
+//   앞부분에서 잠깐 멈춤 → 끝까지 흘림 → 끝에서 잠깐 멈춤 → 다시 앞으로, 반복
+//   넘칠 때만 글자를 안쪽 span으로 감싸 transform으로 밈 (GPU에서 1px보다 잘게 움직여 매끄러움.
+//   text-indent로 밀면 매 프레임 레이아웃을 다시 하고 1px 단위로 끊겨 계단처럼 보였음)
+//   다른 곳에서 textContent를 바꾸면 span이 사라지는데, 그 변화를 감지해 다시 잼
+//   전체화면 곡 제목은 흘리지 않고 여러 줄로 다 보여 줌 (fitTitle)
+const MARQUEE_IDS = ['title', 'artist', 'lp-widget-title', 'lp-widget-artist', 'lp-current-lyric'];
+const MARQUEE_SPEED = 30;     // 흘리는 속도 (px/초)
+const MARQUEE_HOLD_MS = 2000; // 앞·끝에서 멈추는 시간
+const MARQUEE_FADE_EM = 1;    // 잘리는 양 끝을 흐리게 하는 폭 (글자 크기 기준, 끝까지 흘렸을 때는 마지막 글자가 흐린 곳을 벗어나도록 그만큼 더 흘림)
+const MARQUEE_FADE_RAMP_MS = 300; // 왼쪽 흐림이 생기고 사라지는 시간
+// 왼쪽 흐림 폭: 앞부분에 멈춰 있을 때는 0(첫 글자가 흐려지지 않게), 흐르기 시작하면 오른쪽과 같은 폭
+//   마스크 안의 값을 애니메이션하려면 길이 타입으로 등록해야 함
+try { CSS.registerProperty({ name: '--marquee-left', syntax: '<length>', inherits: false, initialValue: '0px' }); } catch (e) { }
+const MARQUEE_PROPS = ['overflow', 'text-overflow', 'text-align', '-webkit-mask-image', 'mask-image'];
+function unwrapMarquee(el) {
+    el.__marqueeLoop?.cancel();
+    el.__marqueeLoop = null;
+    el.__marqueeFade?.cancel();
+    el.__marqueeFade = null;
+    MARQUEE_PROPS.forEach(p => el.style.removeProperty(p));
+    if (el.__marqueeInner?.parentNode === el) el.textContent = el.textContent; // span을 벗기고 글자만 남김
+    el.__marqueeInner = null;
+    el.__marqueeKey = null; // 다음 updateMarquee에서 처음부터 다시 잼
+}
+function updateMarquee(el) {
+    // 같은 글자·크기면 흐르던 것을 처음으로 되돌리지 않음 (단 다른 곳에서 글자를 다시 넣어 span이 사라졌으면 다시 만듦)
+    const key = [el.textContent, el.clientWidth, getComputedStyle(el).fontSize, document.body.classList.contains('fullscreen-mode')].join('|');
+    const wrapped = el.__marqueeInner?.parentNode === el;
+    if (key === el.__marqueeKey && (wrapped || !el.__marqueeLoop)) return;
+    // 같은 글자를 다시 넣어 span만 사라진 경우: 흐르던 위치에서 이어서
+    const resumeAt = key === el.__marqueeKey ? el.__marqueeLoop?.currentTime : null;
+    unwrapMarquee(el);
+    el.__marqueeKey = key;
+    if (!el.clientWidth) return;
+    if (el.id === 'title' && document.body.classList.contains('fullscreen-mode')) return; // 전체화면 제목은 여러 줄로 다 보여 줌 (fitTitle)
+    const over = el.scrollWidth - el.clientWidth;
+    if (over <= 1) return;
+    const fadePx = Math.round(parseFloat(getComputedStyle(el).fontSize) * MARQUEE_FADE_EM);
+    const dist = over + fadePx;
+    const fade = `linear-gradient(to right, transparent 0, #000 var(--marquee-left), #000 calc(100% - ${fadePx}px), transparent)`;
+    // 말줄임 대신 그냥 자르고, 가운데 정렬 글자도 왼쪽부터
+    el.style.setProperty('overflow', 'hidden', 'important'); // 전체화면 제목은 원래 overflow: visible
+    el.style.setProperty('text-overflow', 'clip', 'important');
+    el.style.setProperty('text-align', 'left', 'important');
+    el.style.setProperty('-webkit-mask-image', fade);
+    el.style.setProperty('mask-image', fade);
+    const inner = document.createElement('span');
+    inner.style.cssText = 'display:inline-block;will-change:transform';
+    inner.textContent = el.textContent;
+    el.__marqueeInner = inner;
+    el.replaceChildren(inner);
+    const move = Math.max(1200, dist / MARQUEE_SPEED * 1000);
+    const total = 2 * (MARQUEE_HOLD_MS + move);
+    const at = x => ({ transform: `translateX(${x}px)` });
+    el.__marqueeLoop = inner.animate([
+        { ...at(0), offset: 0 },
+        { ...at(0), offset: MARQUEE_HOLD_MS / total, easing: 'ease-in-out' },
+        { ...at(-dist), offset: (MARQUEE_HOLD_MS + move) / total },
+        { ...at(-dist), offset: (2 * MARQUEE_HOLD_MS + move) / total, easing: 'ease-in-out' },
+        { ...at(0), offset: 1 },
+    ], { duration: total, iterations: Infinity });
+    // 왼쪽 흐림: 흐르기 시작할 때 생기고, 앞부분으로 돌아오면 사라짐 (글자 움직임과 같은 시간표)
+    const ramp = Math.min(MARQUEE_FADE_RAMP_MS, move / 2);
+    const left = (v, t) => ({ '--marquee-left': `${v}px`, offset: t / total });
+    el.__marqueeFade = el.animate([
+        left(0, 0), left(0, MARQUEE_HOLD_MS), left(fadePx, MARQUEE_HOLD_MS + ramp),
+        left(fadePx, total - ramp), left(0, total),
+    ], { duration: total, iterations: Infinity });
+    if (resumeAt != null) { el.__marqueeLoop.currentTime = resumeAt; el.__marqueeFade.currentTime = resumeAt; }
+}
+function scheduleMarquee(el) {
+    if (!el || !el.isConnected || el.__marqueePending) return;
+    el.__marqueePending = true;
+    requestAnimationFrame(() => { el.__marqueePending = false; updateMarquee(el); });
+}
+// 흐르게 할 글자 칸 목록. 나중에 만들어지는 칸(전체화면 제목의 부가 정보 줄)은 watchMarquee로 추가
+const marqueeEls = new Set();
+let marqueeResizeObs = null, marqueeTextObs = null;
+function watchMarquee(el) {
+    if (!el || !marqueeResizeObs) return;
+    for (const old of marqueeEls) if (!old.isConnected) { marqueeEls.delete(old); marqueeResizeObs.unobserve(old); }
+    marqueeEls.add(el);
+    marqueeResizeObs.observe(el);
+    marqueeTextObs.observe(el, { childList: true, characterData: true, subtree: true });
+    scheduleMarquee(el);
+}
+(function setupMarquees() {
+    marqueeResizeObs = new ResizeObserver(entries => entries.forEach(e => scheduleMarquee(e.target)));
+    marqueeTextObs = new MutationObserver(records => records.forEach(r => {
+        const el = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+        // 글자가 바뀐 칸과 그 칸을 품은 칸 모두 다시 잼 (제목 안의 부가 정보 줄 등)
+        marqueeEls.forEach(x => { if (x === el || x.contains(el)) scheduleMarquee(x); });
+    }));
+    MARQUEE_IDS.map(id => document.getElementById(id)).forEach(watchMarquee);
+    const els = { forEach: f => marqueeEls.forEach(f) };
+    // 전체화면을 켜고 끄면 글자 크기가 바뀌므로 모두 다시 잼 (마우스를 멈출 때 붙는 idle 같은 다른 class에는 반응하지 않음:
+    //   반응하면 흐르던 글자가 처음으로 되돌아감. 바·LP 전환은 요소가 보이고 숨으며 크기가 바뀌어 ResizeObserver가 잡음)
+    let wasFullscreen = document.body.classList.contains('fullscreen-mode');
+    new MutationObserver(() => {
+        const now = document.body.classList.contains('fullscreen-mode');
+        if (now !== wasFullscreen) { wasFullscreen = now; els.forEach(scheduleMarquee); }
+    }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    document.fonts?.ready.then(() => els.forEach(scheduleMarquee));
+})();
 
 function getLyricContext(progress) {
     if (currentLyrics.length > 0 && progress < currentLyrics[0].time) {
@@ -981,6 +1176,7 @@ async function fetchLyrics(title, artist, album, videoId = null, retryCount = 0)
 
         const res = await fetch(url).then(r => r.json());
         if (title !== lastTitle || artist !== lastArtist) return;
+        setTitleOriginalArtist(res.originalArtist);
 
         currentLyrics = res.lyrics ? parseLRC(res.lyrics) : [];
         if (currentLyrics.length > 0) {
@@ -1016,7 +1212,8 @@ function splitTitleParts(title) {
     const masked = title.replace(/[\[(（【][^\])）】]*[\])）】]/g, m => '\0'.repeat(m.length));
     const parts = [];
     let start = 0;
-    for (const m of masked.matchAll(/\s+[\/|｜]\s+|\s*[ㅣ┃│]\s*/g)) {
+    // " / "처럼 양쪽에 공백이 있거나, "가짜 얼굴(yama) /하나코 나나 COVER"처럼 한쪽에만 있어도 구분선 ("AC/DC"처럼 붙은 /는 아님)
+    for (const m of masked.matchAll(/\s+(?:\/\/?|[|｜])\s*|\s*(?:\/\/?|[|｜])\s+|\s*[ㅣ┃│]\s*/g)) {
         parts.push(title.slice(start, m.index));
         start = m.index + m[0].length;
     }
@@ -1040,7 +1237,7 @@ function displayTitle(title) {
 function songTitleOnly(raw) {
     const quoted = raw.match(QUOTED_TITLE);
     if (quoted) return quoted[1].trim();
-    if (!/\s[\/|｜]\s|[ㅣ┃│]|[\[【]/.test(raw)) return raw;
+    if (!/\s[\/|｜]|[\/|｜]\s|[ㅣ┃│]|[\[【]/.test(raw)) return raw;
     const parts = splitTitleParts(raw);
     let songPart = parts[0];
     // "원곡 가수 / 곡명 (原題) ┃ 커버 가수" 형태는 두 번째 부분이 곡명 (서버 parseOriginalSong과 같은 기준)
@@ -1764,8 +1961,7 @@ async function syncWithServer() {
         // 같은 곡인데 제목에 "(feat. ~)"가 늦게 붙은 경우: 가사는 그대로 두고 보이는 제목만 바꿈
         if (!isSongChanged && track.title && track.title !== shownTitle && sameSongTitle(shownTitle, track.title)) {
             shownTitle = track.title;
-            document.getElementById('title').textContent = displayTitle(track.title);
-            fitTitle();
+            setTitleText(displayTitle(track.title), track.artist, true); // 같은 곡: 원곡 가수 유지
             const lpTitleEl = document.getElementById('lp-widget-title');
             if (lpTitleEl) lpTitleEl.textContent = displayTitle(track.title);
         }
@@ -1813,8 +2009,7 @@ async function syncWithServer() {
                 await new Promise(r => setTimeout(r, 400));
 
                 shownTitle = track.title;
-                document.getElementById('title').textContent = displayTitle(track.title);
-                fitTitle();
+                setTitleText(displayTitle(track.title), track.artist);
                 document.getElementById('artist').textContent = track.artist || 'Unknown Artist';
                 const lpTitle = document.getElementById('lp-widget-title');
                 const lpArtist = document.getElementById('lp-widget-artist');

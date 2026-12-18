@@ -394,7 +394,8 @@ function splitTitleParts(title) {
     const masked = title.replace(/[\[(（【][^\])）】]*[\])）】]/g, m => '\0'.repeat(m.length));
     const parts = [];
     let start = 0;
-    for (const m of masked.matchAll(/\s+[\/|｜]\s+|\s*[ㅣ┃│]\s*/g)) {
+    // " / "처럼 양쪽에 공백이 있거나, "가짜 얼굴(yama) /하나코 나나 COVER"처럼 한쪽에만 있어도 구분선 ("AC/DC"처럼 붙은 /는 아님)
+    for (const m of masked.matchAll(/\s+(?:\/\/?|[|｜])\s*|\s*(?:\/\/?|[|｜])\s+|\s*[ㅣ┃│]\s*/g)) {
         parts.push(title.slice(start, m.index));
         start = m.index + m[0].length;
     }
@@ -406,10 +407,20 @@ function splitTitleParts(title) {
 const QUOTED_TITLE = /(?:^|[\s|ㅣ｜/])[‘'"“]([^’'"”]{1,60})[’'"”](?=$|[\s|ㅣ｜/,])/;
 const NON_SONG_WORDS = /\b(music video|official|m\/?v|lyric video|live)\b/gi;
 
-function parseOriginalSong(title) {
+// 가수 이름의 표기별 조각 (예: "아오쿠모 린 AOKUMO RIN" → 아오쿠모린 / aokumorin)
+function nameVariants(name) {
+    const n = (t) => (t || '').toLowerCase().replace(/[\s.]+/g, '');
+    const src = (name || '').replace(/\s+-\s+Topic$/i, '');
+    return [...new Set([src, ...(src.match(/[a-zA-Z][a-zA-Z0-9 .'&_-]*|[가-힣][가-힣 ]*|[ぁ-ゟァ-ヿ一-龥][ぁ-ゟァ-ヿ一-龥ー・ ]*/g) || [])].map(n))].filter(v => v.length >= 2);
+}
+
+// performer: 유튜브 뮤직 가수 (커버 가수). 제목에서 이 가수 이름이 든 부분은 곡명·원곡 가수 후보에서 뺌
+function parseOriginalSong(title, performer = '') {
     const tracks = [], artists = [], titles = [];
     const artistOnly = new Set(); // 가수 이름으로 확정된 값 (곡명 후보에서 제외)
     const add = (list, v) => { v = (v || '').trim(); if (v && !list.includes(v)) list.push(v); };
+    const performerVariants = nameVariants(performer);
+    const hasPerformer = (t) => { const n = (t || '').toLowerCase().replace(/[\s.]+/g, ''); return performerVariants.some(v => n.includes(v)); };
 
     // "가수 | '곡명'" 형태 (예: "네네코 마시로(Neneko Mashiro) | ‘봄꿈’", "TAEYEON (태연) 'To. X' / … Cover")
     //   → 따옴표 안이 곡명, 같은 부분의 나머지(괄호 안 포함)는 가수 후보 (원곡 가수이거나 본인)
@@ -439,6 +450,13 @@ function parseOriginalSong(title) {
     }
     const groups = [...songPart.matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => m[1].trim());
     for (const g of groups) {
+        // "[BTS Cover]"처럼 괄호 안의 "가수 Cover"는 원곡 가수 (커버 가수 본인 이름이면 제외. "Cover by X"는 커버 가수)
+        const coverOf = g.match(/^(.+?)\s*(?:cover|커버)$/i);
+        if (coverOf && !/\bby\b/i.test(coverOf[1]) && !NON_SONG_GROUP.test(coverOf[1]) && !hasPerformer(coverOf[1])) {
+            add(artists, coverOf[1]);
+            artistOnly.add(coverOf[1].trim());
+            continue;
+        }
         if (NON_SONG_GROUP.test(g) && !JP_CHARS.test(g)) continue;
 
         const quoted = g.match(/[「『"](.+?)[」』"]/);
@@ -454,7 +472,8 @@ function parseOriginalSong(title) {
             continue;
         }
         // "가수 - 곡명" / "곡명 : 가수" 등 순서가 제각각이므로 양쪽 모두 후보로 사용
-        const parts = g.split(/\s+[-–]\s+|\s*[:：]\s*/).map(s => s.trim()).filter(Boolean);
+        //   "[第六感 l Reol]"처럼 세로줄 대신 소문자 l·|·ㅣ를 쓴 경우도 구분선
+        const parts = g.split(/\s+[-–lㅣ|｜]\s+|\s*[:：]\s*/).map(s => s.trim()).filter(Boolean);
         if (parts.length === 2) {
             parts.forEach(p => { add(tracks, p); add(artists, p); });
         } else {
@@ -467,13 +486,15 @@ function parseOriginalSong(title) {
     // 괄호 밖의 "곡명 - 가수" (예: "라일락[ライラック] - Mrs. GREEN APPLE")
     const outside = songPart.replace(/[\[(（【][^\])）】]*[\])）】]/g, ' ').replace(/\s+/g, ' ')
         .replace(/^[\s\-–~:]+|[\s\-–~:]+$/g, '').trim(); // 괄호를 빼고 남은 "orion -"의 "-" 제거
-    const outsideParts = outside.split(/\s+[-–]\s+/).map(s => s.trim()).filter(Boolean);
+    let outsideParts = outside.split(/\s+[-–]\s+/).map(s => s.trim()).filter(Boolean);
+    // "네리사 레이븐크로프트 x 아오쿠모 린 - Dynamite"처럼 한쪽이 커버 가수(들)이면 나머지 쪽이 곡명
+    if (outsideParts.length === 2 && outsideParts.filter(hasPerformer).length === 1) outsideParts = outsideParts.filter(p => !hasPerformer(p));
     if (outsideParts.length === 2) outsideParts.forEach(p => add(artists, p));
     // 괄호를 뺀 곡명 후보 (예: "W/X/Y", "Henceforth - Orangestar" → Henceforth / Orangestar, "푸름과 여름")
     // 한글/일본어가 들어간 쪽을 대표 곡명으로 우선 (예: "Mrs. GREEN APPLE - 춘수" → 춘수)
     outsideParts.length === 2
         ? [...outsideParts].sort((a, b) => Number(/[가-힣ぁ-ゟァ-ヿ一-龥]/.test(b)) - Number(/[가-힣ぁ-ゟァ-ヿ一-龥]/.test(a))).forEach(p => add(titles, p))
-        : add(titles, outside);
+        : add(titles, outsideParts.length === 1 ? outsideParts[0] : outside);
 
     // 괄호 밖에 있는 일본어 원제도 후보로 추가
     for (const seg of songPart.match(JP_SEGMENTS) || []) add(tracks, seg);
@@ -692,7 +713,11 @@ app.get('/lyrics', async (req, res) => {
     if (req.query.prefetch) console.log(`[가사 검색] ⏭️ 다음 곡 미리 찾기: ${title} (${videoId})`);
     // 가사를 찾은 응답만 보관 (못 찾은 경우는 다음에 다시 시도: 재생 중일 때는 유튜브 자막 단계가 추가로 있음)
     const sendJson = res.json.bind(res);
+    // 커버 영상이면 원곡 가수도 함께 알려 줌 (위젯이 전체화면 제목 아래에 "원곡 가수 · Cover"로 표시)
+    //   가사를 찾은 원곡의 가수가 있으면 그 이름, 없으면 제목에서 찾은 원곡 가수
+    let originalArtistForDisplay = null;
     res.json = (body) => {
+        if (body && originalArtistForDisplay && body.originalArtist === undefined) body = { ...body, originalArtist: originalArtistForDisplay };
         if (lyricsCacheKey && body?.lyrics) cacheSet(lyricsResultCache, lyricsCacheKey, body);
         return sendJson(body);
     };
@@ -708,7 +733,7 @@ app.get('/lyrics', async (req, res) => {
 
     // 2. 노래 제목 정제
     // ("/"나 "-"로 무작정 자르면 "W/X/Y" → "W"처럼 곡명이 망가지므로 커버 가수 부분과 괄호만 제거)
-    const original = parseOriginalSong(title);
+    const original = parseOriginalSong(title, artist);
     let cleanTitle = original.titles[0] || original.tracks[0] || title.split(/[\[\(\-\/\|]/)[0].trim();
     if (!cleanTitle) cleanTitle = title.trim();
 
@@ -786,7 +811,7 @@ app.get('/lyrics', async (req, res) => {
     const englishMeta = /[가-힣ぁ-ゟァ-ヿ一-龥]/.test(`${title} ${artist}`) ? await fetchEnglishMetadata(videoId) : null;
     // 제목이 같아도 가수만 영어 표기가 다른 경우가 있음 (예: Festa! / 아카네 리제 → Festa! / Akane Lize)
     const englishTitle = englishMeta && (normalize(englishMeta.title) !== normalize(title) || normalize(englishMeta.artist) !== normalize(artist))
-        ? (parseOriginalSong(englishMeta.title).titles[0] || englishMeta.title) : null;
+        ? (parseOriginalSong(englishMeta.title, englishMeta.artist).titles[0] || englishMeta.title) : null;
     const englishExpect = /[ぁ-ゟァ-ヿ]/.test(cleanTitle) ? 'ja' : null;
     // 곡명에 가나가 있으면 일본어 가사만 채택 (로마자 표기 가사 제외. 예: 怪獣の花唄 → "Omoidasu no wa kimi no uta")
     // 유튜브 뮤직 제목에 한글이 있는 한국 곡이면 한국어 가사만 채택 (예: "LOVE SCENARIO (사랑을 했다)"
@@ -877,6 +902,7 @@ app.get('/lyrics', async (req, res) => {
     // 제목 앞 【아야츠노 유니】처럼 괄호 안에 커버 가수 본인 이름이 적힌 경우는 원곡 가수가 아니므로 제외
     const performerNames = [cleanArtist, artist || '', ...coverArtists].map(normalize).filter(n => n.length >= 2);
     const isPerformer = (a) => { const n = normalize(a); return !!n && performerNames.some(p => p.includes(n) || n.includes(p)); };
+    if (isCover) originalArtistForDisplay = realOriginalArtists.find(a => !isPerformer(a)) || null;
     const originalArtistScripts = [...new Set(realOriginalArtists.filter(a => !isPerformer(a)).flatMap(a => [...scriptsOf(a)]))].filter(sc => sc !== 'latin');
     // 가사가 원곡 가수 이름의 문자(한글/일본어)로 '주로' 쓰였는지 (몇 글자 섞인 것만으로는 인정하지 않음)
     //   예: phony / ツミキ 커버에 Will Stetson의 영어 커버 가사가 붙던 문제 (영어 가사에 "パラッダ" 몇 글자가 있어 통과)
@@ -930,6 +956,8 @@ app.get('/lyrics', async (req, res) => {
             const bestMatch = findBestLyrics(candidates.filter(durationClose), expectLang, params.track_name);
             if (bestMatch) {
                 console.log(`[가사 검색] 📜 lrclib 가사 사용 (${bestMatch.trackName} / ${bestMatch.artistName})`);
+                // 커버 가수 이름으로 올라간 가사(예: Surges / 아카네 리제 AKANE LIZE)면 원곡 가수가 아니므로 제목에서 찾은 원곡 가수 그대로
+                if (isCover && bestMatch.artistName && !isPerformer(bestMatch.artistName)) originalArtistForDisplay = bestMatch.artistName;
                 return res.json({ lyrics: bestMatch.syncedLyrics, source: 'lrclib' });
             }
             // 길이가 다른 결과도 가사가 곡 안에 들어와야 함 (가사가 곡보다 길면 다른 버전)
@@ -1035,8 +1063,13 @@ app.get('/lyrics', async (req, res) => {
 
     // [마지막] 유튜브 자막: 지금 재생 중인 영상만 가능 (페이지의 플레이어가 자막을 불러와야 하므로)
     //   자막 언어는 제목 → 가수 이름의 언어 순으로 우선 (예: 제목이 일본어면 일본어 자막)
+    //   단 커버 영상은 원곡 언어를 먼저: 원곡 정보(원제·원곡 가수)에 일본어가 있으면 일본어 자막부터
+    //   (예: "가짜 얼굴(yama) /하나코 나나 COVER"는 일본어로 부르고 일본어 자막(원래 가사)과 한국어 자막(번역)이 같이 있는데,
+    //    제목이 한국어라 한국어 번역 자막을 가사로 썼음. 제목에 "한국어 커버"처럼 적힌 곡은 한국어 자막부터)
     if (videoId && playerState.videoId === videoId) {
-        const langs = [...new Set([detectTextLang(title), detectTextLang(cleanArtist)].filter(Boolean))];
+        const koreanCover = /한국어|korean|韓国語/i.test(title);
+        const originalLang = isCover && !koreanCover && [...original.tracks, ...original.artists].some(t => JP_CHARS.test(t)) ? 'ja' : null;
+        const langs = [...new Set([koreanCover ? 'ko' : originalLang, detectTextLang(title), detectTextLang(cleanArtist)].filter(Boolean))];
         // 공식 음원(자동 생성 음원 영상)은 자막이 없는 경우가 많으므로 같은 곡의 뮤직비디오도 후보로 전달
         const candidates = pageCaptions.has(videoId) ? [] : await findMusicVideoIds(cleanTitle, cleanArtist, videoId);
         const lyrics = await requestPageCaptions(videoId, langs, candidates);

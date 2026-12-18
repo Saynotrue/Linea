@@ -1354,11 +1354,28 @@ body.fullscreen-mode #title {
     font-weight: 800 !important;
     line-height: 1.3 !important;
     margin-bottom: 8px !important;
-    /* 곡 제목은 아무리 길어도 한 줄: 줄바꿈·말줄임 대신 폭에 맞게 글자 크기를 줄임 (app.js fitTitle) */
+    /* 곡 제목: 넘치면 글자 크기를 줄이고, 그래도 길면 여러 줄로 (app.js fitTitle). 부가 정보는 아래 .title-sub 줄로 */
     display: block !important;
     overflow: visible !important;
     text-overflow: clip !important;
     white-space: nowrap !important;
+}
+
+/* 곡명 아래 부가 정보 줄 (app.js splitTitle: "(Movie Edit)", "(from ~)", " - " 뒤 부분 등)
+   글자 크기·굵기·색·흐림은 가수 이름과 같게 (색은 app.js applyGradient가 가수 이름과 같은 값을 --title-sub-color로)
+   가수 이름처럼 한 줄, 넘치면 좌우로 흐름 (app.js updateMarquee) */
+body.fullscreen-mode #title .title-sub {
+    display: block !important;
+    overflow: hidden;
+    white-space: nowrap !important;
+    text-overflow: ellipsis;
+    font-size: 22px !important;
+    font-weight: 400 !important;
+    line-height: normal !important;
+    color: var(--title-sub-color, inherit);
+    transition: color 1.5s ease;
+    opacity: 0.7;
+    margin-top: 2px;
 }
 
 body.fullscreen-mode #artist {
@@ -1711,6 +1728,7 @@ body.fullscreen-mode.art-video-loading.art-video-on.art-video-blur.art-video-bg-
     color: #ffffff !important;
 }
 
+body.fullscreen-mode.art-video-loading.art-video-on.art-video-blur.art-video-bg-ready #title .title-sub,
 body.fullscreen-mode.art-video-loading.art-video-on.art-video-blur.art-video-bg-ready #artist {
     color: rgba(255, 255, 255, 0.7) !important;
 }

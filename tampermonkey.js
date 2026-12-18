@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linea Connector (YouTube Music)
 // @namespace    http://tampermonkey.net/
-// @version      9.8
+// @version      9.9
 // @author       You
 // @match        https://music.youtube.com/*
 // @match        https://www.youtube.com/embed/*
@@ -15,7 +15,7 @@
     'use strict';
 
     // 위젯에 알려 주는 스크립트 버전 (위 @version과 같게). 오래됐으면 위젯이 업데이트를 안내함
-    const SCRIPT_VERSION = '9.8';
+    const SCRIPT_VERSION = '9.9';
     // Linea Connector 확장 프로그램은 이 파일 앞에 LINEA_CONNECTOR = true를 붙여 씀 (linea-connector/sync.js)
     const SCRIPT_HOST = typeof LINEA_CONNECTOR !== 'undefined' && LINEA_CONNECTOR ? 'connector' : 'tampermonkey';
 
@@ -270,6 +270,18 @@
         return title;
     }
 
+    // 일본어 곡 등은 mediaSession에 영어 제목만 들어 있는 경우가 있음. 재생 바 제목이 "원어 제목 - 영어 제목"이면 원어 쪽을 사용
+    //   예: mediaSession "Is There Still Anything That Love Can Do? (Movie Edit)"
+    //       재생 바 "愛にできることはまだあるかい (Movie edit) - Is There Still Anything That Love Can Do? (Movie Edit)"
+    function originalScriptTitle(title, barTitle) {
+        if (!title || !barTitle) return title;
+        const b = barTitle.trim(), t = title.trim();
+        if (b.length <= t.length || !b.toLowerCase().endsWith(t.toLowerCase())) return title;
+        const front = b.slice(0, b.length - t.length).replace(/\s+[-–—]\s*$/, '');
+        if (front === b.slice(0, b.length - t.length)) return title; // " - "로 이어진 게 아니면 그대로
+        return /[가-힣ぁ-ゟァ-ヿ一-龥]/.test(front) && !/[가-힣ぁ-ゟァ-ヿ一-龥]/.test(t) ? front.trim() : title;
+    }
+
     // 곡 정보: mediaSession(유튜브 뮤직이 직접 채움) → 플레이어 API → 플레이어 바 DOM 순으로 조회
     // 🚨 페이지 전체를 대상으로 한 셀렉터(yt-formatted-string.title 등)는 홈 화면 카드 제목을 잘못 집어오므로 사용 금지
     function getTrackInfo() {
@@ -294,6 +306,7 @@
         }
 
         const barTitleEl = bar?.querySelector('.content-info-wrapper .title');
+        title = originalScriptTitle(title, barTitleEl?.getAttribute('title') || barTitleEl?.textContent);
         title = withFeat(title, barTitleEl?.getAttribute('title'), barTitleEl?.textContent, videoData.title);
 
         // 자동 생성 아티스트 채널은 "K/DA - Topic"처럼 " - Topic"이 붙음
