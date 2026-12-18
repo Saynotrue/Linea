@@ -529,11 +529,10 @@ function refitLyricLines() {
 
 // 전체화면 곡 제목은 곡명과 부가 정보를 나눠, 부가 정보는 곡명 아래 작은 글씨로 (바·LP 모드는 한 줄 그대로)
 //   부가 정보: 제목 "끝에" 붙은 괄호 (Movie Edit), (from ~), [Remastered] 와 " - " 뒤 부분
-//   가운데 괄호는 곡명의 일부일 수 있어 그대로 (예: 運命(サダメ)とは). 피처링 "(feat. ~)", "(with ~)"는 곡명 줄에 남김
+//   가운데 괄호는 곡명의 일부일 수 있어 그대로 (예: 運命(サダメ)とは). 피처링 "(feat. ~)"도 부가 정보
 //   예: "Only Us (from the VALORANT Short Film)" → "Only Us" / "from the VALORANT Short Film"
 //       "愛にできることはまだあるかい (Movie edit) - Is There Still …" → "愛にできることはまだあるかい" / "Movie edit · Is There Still …"
 //   " - " 앞이 가수 이름이면("가수 - 곡명" 형태 영상 제목) 뒤쪽이 곡명
-const TITLE_FEAT_GROUP = /^[(\[（【]\s*(?:feat|ft|featuring|with)\b/i;
 // originalArtist: 커버곡의 원곡 가수 (서버가 알려 줌). 부가 정보가 "Cover"뿐이면 "원곡 가수 · Cover"로
 //   (예: "HELP!! [Kobo Kanaeru] / 시즈키 토아 Cover" → "HELP!!" / "Kobo Kanaeru · Cover".
 //    "가짜 얼굴(yama) (Cover)"처럼 제목에 이미 원곡 가수가 남아 있으면 그대로 "yama · Cover")
@@ -573,20 +572,15 @@ function splitTitle(full, artist = '', originalArtist = '', artistPart = '') {
         if (a && (left === a || a.includes(left) || variants.some(v => left.includes(v)))) main = dash[2];
         else { main = dash[1]; dashPart = dash[2]; }
     }
-    const extras = [], feats = [];
+    const extras = [];
     let m;
     const peeled = []; // 끝에서 떼어 낸 괄호 묶음 (제목 순서대로)
     while ((m = trailingBracketGroup(main))) {
         peeled.unshift(m);
         main = m.rest;
     }
-    // 프로듀싱(Prod.)이 함께 있으면 피처링도 부가 정보 줄에 같이 (예: "Prod. by 코드 쿤스트 · feat. 개코, 넉살 (Nucksal)")
-    //   피처링만 있으면 곡명 줄에 남김
-    const hasProd = peeled.some(g => /^\s*prod(?:uced)?\b\.?/i.test(g.inner));
-    for (const g of peeled) {
-        if (TITLE_FEAT_GROUP.test(g.group) && !hasProd) feats.push(g.group);
-        else if (g.inner.trim()) extras.push(g.inner.trim());
-    }
+    // 피처링(feat.)·프로듀싱(Prod.)도 모두 부가 정보 줄로 (예: "Prod. by 코드 쿤스트 · feat. 개코, 넉살 (Nucksal)")
+    for (const g of peeled) if (g.inner.trim() && !extras.includes(g.inner.trim())) extras.push(g.inner.trim());
     if (dashPart) extras.push(dashPart);
     // 서버가 원곡 가수를 알려 주면 커버곡 (채널 가수와 원곡 가수가 다름). 제목에 커버 표시가 없어도 "Cover"를 붙임
     if (originalArtist && !extras.some(e => /^cover$/i.test(e))) extras.push('Cover');
@@ -598,7 +592,7 @@ function splitTitle(full, artist = '', originalArtist = '', artistPart = '') {
         else extras.splice(extras.findIndex(e => /^cover$/i.test(e)), 0, originalArtist);
     }
     if (!main.trim() || (!extras.length && !dash)) return { main: full, sub: '' };
-    return { main: [main.trim(), ...feats].join(' '), sub: extras.join(' · ') };
+    return { main: main.trim(), sub: extras.join(' · ') };
 }
 // 곡 제목을 넣을 때는 이 함수로 (전체제목을 기억해 두고, 전체화면이면 나눠서 보여 줌)
 function setTitleText(full, artist = '', keepOriginalArtist = false, rawTitle = full) {
