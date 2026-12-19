@@ -1212,6 +1212,7 @@ async function fetchLyrics(title, artist, album, videoId = null, retryCount = 0)
         setTitleOriginalArtist(res.originalArtist, res.titleArtistPart);
 
         currentLyrics = res.lyrics ? parseLRC(res.lyrics) : [];
+        updateTranslateBadge(); // 한국어 가사면 번역 버튼을 끈 모양으로, 외국어 가사면 설정대로
         if (currentLyrics.length > 0) {
             lyricsSettledTitle = title;
             lastLyricIdx = -1;
@@ -1316,9 +1317,8 @@ async function requestTranslation() {
     if (!appConfig.showTranslation || currentLyrics.length === 0) return;
     const lyrics = currentLyrics;
     if (lyrics.translationDone || translationRequestFor === lyrics) return;
-    if (lyrics.koreanLyrics) { // 번역 서버에 보내지 않고 끝냄
+    if (lyrics.koreanLyrics) { // 번역 서버에 보내지 않고 끝냄 (버튼은 꺼진 모양으로 보임)
         lyrics.translationDone = true;
-        showToast('한국어 가사라 번역하지 않아요', 1800);
         return;
     }
     translationRequestFor = lyrics;
@@ -1360,9 +1360,14 @@ const fetchRefinedTranslation = (lines, title, artist, prefetch = false) => fetc
     body: JSON.stringify({ lines, title, artist, prefetch }),
 }).then(r => r.json());
 // 지금 곡 번역이 Gemini 번역(AI)이면 번역 버튼 "가" 아래에 AI 표시, Gemini가 번역 중이면 버튼이 밝아졌다 어두워졌다 함
+// 번역 버튼 켜짐 표시: 번역을 켜 뒀어도 한국어 가사인 곡에서는 꺼진 모양으로 보이고,
+//   다음 곡이 외국어 가사면 다시 켜진 모양으로 돌아옴 (설정값 showTranslation은 그대로 둠)
 function updateTranslateBadge() {
     const btn = document.getElementById('btn-translate'); // 앱 시작 직후(위 상수가 준비되기 전)에도 불릴 수 있어 직접 찾음
     const lyrics = currentLyrics || [];
+    const active = !!appConfig.showTranslation && !lyrics.koreanLyrics;
+    btn?.classList.toggle('active', active);
+    btn?.setAttribute('aria-pressed', String(active));
     btn?.classList.toggle('ai', !!(appConfig.showTranslation && lyrics.aiTranslated));
     btn?.classList.toggle('ai-working', !!(appConfig.showTranslation && lyrics.refining && !lyrics.aiTranslated));
 }
@@ -1399,6 +1404,8 @@ if (btnTranslate) {
         <text class="tr-ai-label" x="16.2" y="22.2" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="6.4" font-weight="800" letter-spacing="-0.3" fill="currentColor" stroke="none">AI</text>
     </svg>`;
     btnTranslate.addEventListener('click', () => {
+        // 한국어 가사에서는 번역할 게 없으므로 설정을 바꾸지 않음 (켜 둔 번역은 다음 외국어 곡에서 다시 켜짐)
+        if (currentLyrics.koreanLyrics) { showToast('한국어 가사라 번역하지 않아요', 1800); return; }
         appConfig.showTranslation = !appConfig.showTranslation;
         saveSettings();
         lastLyricIdx = -1; // 번역 줄을 붙이거나 떼고 다시 그림
@@ -2520,8 +2527,7 @@ function applyConfigToApp() {
     document.body.classList.toggle('art-video-blur', appConfig.videoBackground !== 'album');
     document.getElementById('btn-lyrics')?.setAttribute('aria-pressed', String(!!appConfig.showLyrics));
     document.getElementById('btn-lyrics')?.classList.toggle('active', !!appConfig.showLyrics);
-    document.getElementById('btn-translate')?.classList.toggle('active', !!appConfig.showTranslation);
-    document.getElementById('btn-translate')?.setAttribute('aria-pressed', String(!!appConfig.showTranslation));
+    updateTranslateBadge();
     applyGradient(null);
 
     ipcRenderer.send('update-system-settings', {
