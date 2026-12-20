@@ -678,12 +678,15 @@ function hasInlineTranslation(lyrics) {
 
 // lrclib은 과부하(503 ServerOverloaded)나 요청 제한(429)이 수시로 발생하므로 간격을 늘려가며 최대 3번 재시도
 const LRCLIB_RETRY_DELAYS = [1000, 2000, 4000];
+// lrclib에 다른 곡 가사가 잘못 등록된 항목 (검색 결과에서 빼서 다음 제공처의 가사를 쓰게 함)
+//   42486418: 먼치킨 (feat. 그냥노창, jvcki wai) / 래원 — 다른 곡("Anarchy" 후렴) 가사. NetEase에는 맞는 가사가 있음
+const LRCLIB_BAD_IDS = new Set([42486418]);
 async function searchLrclib(params) {
     for (let attempt = 0; ; attempt++) {
         try {
             const { data } = await axios.get('https://lrclib.net/api/search', { params, timeout: 5000 });
             // 훼손된 가사, 한국어를 로마자로 적은 가사, 원문 옆에 영어 번역을 붙인 가사는 후보에서 뺌
-            return (data || []).filter(r => !isVandalizedLyrics(r.syncedLyrics) && !isRomanizedKorean(r.syncedLyrics) && !hasInlineTranslation(r.syncedLyrics));
+            return (data || []).filter(r => !LRCLIB_BAD_IDS.has(r.id) && !isVandalizedLyrics(r.syncedLyrics) && !isRomanizedKorean(r.syncedLyrics) && !hasInlineTranslation(r.syncedLyrics));
         } catch (e) {
             const status = e.response?.status;
             if (attempt < LRCLIB_RETRY_DELAYS.length && (status === 503 || status === 429)) {
