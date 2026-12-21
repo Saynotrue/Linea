@@ -384,14 +384,22 @@ async function findMusicVideoIds(title, artist, excludeId) {
 
         const nTitle = normalize(title);
         const nArtist = normalize(artist);
-        return videos
+        const picked = videos
             .slice(0, 8)
             .filter(v => v.id !== excludeId && normalize(v.title).includes(nTitle))
             // 원곡 제목에 없는 커버/노래방/연주/티저 등의 키워드가 붙은 영상은 제외
             .filter(v => !MV_EXCLUDE_KEYWORDS.test(v.title) || MV_EXCLUDE_KEYWORDS.test(title))
             .sort((a, b) => Number(normalize(b.owner + b.title).includes(nArtist)) - Number(normalize(a.owner + a.title).includes(nArtist)))
-            .slice(0, 2)
-            .map(v => v.id);
+            .slice(0, 2);
+        const ids = picked.map(v => v.id);
+        // 영어 곡명인데 뮤직비디오 제목에 한국어 곡명이 함께 적혀 있으면(예: "OSUN - 선율, THE MELODY (Official Video)")
+        //   한국어로 부르는 곡일 가능성이 큼 → 자막도 한국어부터 (영어 자막은 해외 팬용 번역인 경우가 많음)
+        //   "아이유 - Love wins all"처럼 " - " 앞의 가수 이름과 괄호 안(가수 한글 표기 등)은 보지 않음
+        const hangulOutsideArtist = (t) => /[가-힣]/.test(t.replace(/^[^-–]*\s[-–]\s/, ' ').replace(/[\[(（【][^\])）】]*[\])）】]/g, ' ')
+            .replace(new RegExp(String(artist).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), ' ')
+            .replace(/가사|자막|공식|뮤직비디오|라이브|교차편집|무대/g, ' '));
+        ids.koreanTitle = !/[가-힣]/.test(title) && !!picked[0] && hangulOutsideArtist(picked[0].title);
+        return ids;
     } catch (err) {
         console.error('[가사 검색] 뮤직비디오 검색 오류:', err.message);
         return [];
@@ -401,6 +409,8 @@ async function findMusicVideoIds(title, artist, excludeId) {
 // ─── 원곡 정보 추출 (커버 영상 제목 → 원곡 가수 / 원제) ─────────
 const JP_CHARS = /[ぁ-ゟァ-ヿ一-龥]/;
 const JP_SEGMENTS = /[ぁ-ゟァ-ヿ一-龥々〆ー・·]+/g;
+// 작품 이름 + OST (예: "[날씨의 아이 OST]", "(요네즈 켄시ㅣ그대들은 어떻게 살 것인가 OST)")
+const OST_WORDS = /\bost\b|o\.s\.t|사운드\s*트랙|주제가|삽입곡/i;
 const NON_SONG_GROUP = /cover|커버|ver\.?|version|official|m\/?v|live|라이브|full|short|가사|lyrics|자막|\bedit\b|\bmovie\b|remix|acoustic|tv\s*size|remaster|^\s*(4k|8k|hd|fhd|uhd|hq|1080p|4k\s*60fps)\s*$/i;
 
 // 예) "물떼새[ヨルシカ - 千鳥] | 아라하시 타비 cover"        → 후보: 千鳥 / ヨルシカ
@@ -468,7 +478,13 @@ function parseOriginalSong(title, performer = '') {
         songPart = titleParts[1];
     }
     const groups = [...songPart.matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => m[1].trim());
-    for (const g of groups) {
+    for (let g of groups) {
+        // 괄호 안의 OST 표기는 가수 이름이 아님 → 그 조각만 빼고 나머지(원곡 가수 등)는 사용
+        //   예: "요네즈 켄시ㅣ그대들은 어떻게 살 것인가 OST" → 요네즈 켄시, "강철의 연금술사 OST 鋼の錬金術師, SID" → SID
+        if (OST_WORDS.test(g)) {
+            g = g.split(/\s*[ㅣ|｜\/／,、]\s*|\s+[-–]\s+/).map(p => p.trim()).filter(p => p && !OST_WORDS.test(p)).join(' / ');
+            if (!g) continue;
+        }
         // "[BTS Cover]"처럼 괄호 안의 "가수 Cover"는 원곡 가수 (커버 가수 본인 이름이면 제외. "Cover by X"는 커버 가수)
         const coverOf = g.match(/^(.+?)\s*(?:cover|커버)$/i);
         if (coverOf && !/\bby\b/i.test(coverOf[1]) && !NON_SONG_GROUP.test(coverOf[1]) && !hasPerformer(coverOf[1])) {
@@ -576,7 +592,7 @@ async function resolveJapaneseTitle(koreanTitle, originalArtist) {
 //   원제·영어 제목으로 lrclib을 검색해, 곡명이 같은 결과에 가장 많이 나온 첫 번째 가수를 원곡 가수로 봄
 //   (부가 정보 표시용. 커버는 다른 언어로 부르는 경우도 있어 가사 선택에는 쓰지 않음)
 const originalArtistCache = new Map();
-async function lookupOriginalArtist(names, koreanTitle, isPerformer) {
+async function lookupOriginalArtist(names, koreanTitle, isPerformer, playingSec = 0, hints = []) {
     const key = [...names, koreanTitle].join('|');
     if (originalArtistCache.has(key)) return originalArtistCache.get(key);
     const queries = [...names];
@@ -584,29 +600,55 @@ async function lookupOriginalArtist(names, koreanTitle, isPerformer) {
         const jp = await resolveJapaneseTitle(koreanTitle, '');
         if (jp) queries.push(jp);
     }
+    // 커버 가수 이름에 우연히 들어 있는 짧은 이름은 커버 가수로 보지 않음 (예: "스텔라이브 STELLIVE"의 ive ↔ IVE)
+    const performer = (a) => normalize(a).length >= 4 && isPerformer(a);
     const counts = new Map(), display = new Map();
-    await Promise.all([...new Set(queries)].slice(0, 3).map(async (q) => {
+    // 같은 가수의 가나/로마자 표기는 하나로 셈 (예: キノシタ ↔ kinoshita)
+    const keyOf = (name) => normalize(KANA_ONLY.test(name) ? kanaToRomaji(name) : name);
+    let failed = false;
+    const foundBy = new Map(); // 길이와 관계없이 결과에 나온 가수 → 그 가수가 나온 검색어들 (제목에 적힌 이름과 맞춰 볼 때 사용)
+    await Promise.all([...new Set(queries)].slice(0, 4).map(async (q) => {
         const nq = normalize(q);
         if (nq.length < 2) return;
-        const all = await searchLrclib({ track_name: q }).catch(() => []);
+        const all = await searchLrclib({ track_name: q }).catch(() => { failed = true; return []; });
         // 싱크 가사가 있는 결과를 우선 (게임 유닛 등의 커버 음원은 가사 없이 등록된 경우가 많음. 예: MORE MORE JUMP!)
         const synced = all.filter(r => r.syncedLyrics);
         for (const r of synced.length ? synced : all) {
             const nt = normalize(r.trackName);
             if (!nt || !(nt.includes(nq) || nq.includes(nt))) continue;
-            const first = String(r.artistName || '').split(/\s*[\/&,、;×]\s*|\s+(?:x|feat\.?|ft\.?|with)\s+|[()（）]/i)[0].trim();
-            // 같은 가수의 가나/로마자 표기는 하나로 셈 (예: キノシタ ↔ kinoshita)
-            const n = normalize(KANA_ONLY.test(first) ? kanaToRomaji(first) : first);
-            if (!n || isPerformer(first)) continue;
+            const artistNames = String(r.artistName || '').split(/\s*[\/&,、;×]\s*|\s+(?:x|feat\.?|ft\.?|with)\s+|[()（）]/i).map(a => a.trim()).filter(Boolean);
+            for (const a of artistNames) {
+                const k = keyOf(a);
+                if (!display.has(k)) display.set(k, a);
+                if (!foundBy.has(k)) foundBy.set(k, new Set());
+                foundBy.get(k).add(keyOf(q));
+            }
+            // 영어 곡명은 동명곡이 많으므로 길이가 크게 다른 결과는 셈하지 않음 (커버는 보통 원곡과 길이가 비슷함)
+            //   (예: "Sabotage (緑黄色社会)" 커버에 Beastie Boys, "PLAY (Giga)"에 J Hus, "RAIN (SID)"에 Roxy Music이 뽑히던 문제)
+            //   가나가 들어간 일본어 원제는 동명곡이 드물고 짧게 부른 커버도 많아 길이를 보지 않음 (예: クリスマスソング 257초 커버 ↔ 원곡 약 5분)
+            //   한자만 있는 제목은 같은 제목의 중국 노래가 있어 길이를 봄 (예: 鏡花水月 → 梅艷芳)
+            if (!/[ぁ-ゟァ-ヿ]/.test(q) && playingSec && r.duration && Math.abs(r.duration - playingSec) > 25) continue;
+            const first = artistNames[0] || '';
+            const n = keyOf(first);
+            if (!n || performer(first)) continue;
             counts.set(n, (counts.get(n) || 0) + 1);
-            if (!display.has(n)) display.set(n, first);
         }
     }));
-    // 2건 이상이고 다른 가수보다 확실히 많을 때만
+    // 제목에 적힌 이름이 검색 결과의 가수로도 나오면 그 이름 (예: "BLACKHOLE - IVE" → 다른 가수가 더 많아도 IVE)
+    //   그 이름 자체로 검색한 결과에만 나온 경우는 제외: 곡명을 가수 칸에 잘못 적은 항목일 수 있음
+    //   (예: "サクラキミワタシ" 검색 결과의 가수 "SAKURA KIMI WATASHI", "一二三"의 가수 "一二三")
+    const hinted = hints.map(keyOf).find(k => k && [...(foundBy.get(k) || [])].some(src => src !== k) && !performer(display.get(k)));
+    // 그 외에는 2건 이상이고 다른 가수보다 확실히 많을 때만
+    // "B小町 ルビー(CV:…)"처럼 그룹명 뒤에 멤버가 띄어쓰기로 붙은 표기는 그룹명("B小町")과 같은 가수로 합침
+    for (const [k, c] of [...counts]) {
+        const d = display.get(k);
+        const base = [...counts.keys()].find(s => s !== k && d.startsWith(display.get(s) + ' '));
+        if (base) { counts.set(base, counts.get(base) + c); counts.delete(k); }
+    }
     const [top, second] = [...counts].sort((a, b) => b[1] - a[1]);
-    const result = top && top[1] >= 2 && (!second || top[1] > second[1]) ? display.get(top[0]) : null;
+    const result = hinted ? display.get(hinted) : top && top[1] >= 2 && (!second || top[1] > second[1]) ? display.get(top[0]) : null;
     if (result) console.log(`[가사 검색] 🎤 원곡 가수 확인: ${[...new Set(queries)].join(' / ')} → ${result}`);
-    cacheSet(originalArtistCache, key, result);
+    if (result || !failed) cacheSet(originalArtistCache, key, result); // lrclib이 바빠서 못 찾은 경우는 다음에 다시 시도
     return result;
 }
 
@@ -815,7 +857,8 @@ app.get('/lyrics', async (req, res) => {
     let originalArtistForDisplay = null;
     let originalArtistLookup = null; // 제목에 원곡 가수가 없는 커버곡: lrclib에서 찾는 중인 원곡 가수
     res.json = (body) => {
-        if (body && !originalArtistForDisplay && originalArtistLookup) {
+        // "잠시 뒤 다시 시도" 응답에는 붙이지 않음 (다시 찾으면 가사를 찾은 원곡의 가수로 정확히 알 수 있음)
+        if (body && !body.retry && !originalArtistForDisplay && originalArtistLookup) {
             const lookup = originalArtistLookup;
             originalArtistLookup = null;
             return lookup.then(name => { if (name) originalArtistForDisplay = name; }, () => { }).then(() => res.json(body));
@@ -1014,13 +1057,13 @@ app.get('/lyrics', async (req, res) => {
     const isPerformer = (a) => { const n = normalize(a); return !!n && performerNames.some(p => p.includes(n) || n.includes(p)); };
     if (isCover) originalArtistForDisplay = realOriginalArtists.find(a => !isPerformer(a)) || null;
     if (isCover && !originalArtistForDisplay) {
-        // 원제(일본어)·괄호 안 영어 제목(예: "[Poppin' Candy☆Fever!]")·유튜브 뮤직 영어 제목으로 원곡 가수를 찾음
+        // 원제(일본어)·괄호 안 영어 제목(예: "[Poppin' Candy☆Fever!]")·한글 없는 곡명(예: Grand Escape)·유튜브 뮤직 영어 제목으로 원곡 가수를 찾음
         const songPart = splitTitleParts(title)[0] || '';
         const latinGroups = [...songPart.matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => m[1].trim())
             .filter(g => /[a-zA-Z]{2}/.test(g) && !/[가-힣]/.test(g) && !isPerformer(g)
                 && !/\b(cover|ver|version|official|m\/?v|live|prod|feat|ft|remix|edit|lyrics?|full|short|tv\s*size)\b/i.test(g));
-        originalArtistLookup = lookupOriginalArtist([...original.tracks, ...latinGroups, englishTitle || ''].filter(Boolean),
-            /[가-힣]/.test(cleanTitle) ? cleanTitle : '', isPerformer);
+        originalArtistLookup = lookupOriginalArtist([...original.tracks, ...latinGroups, ...original.titles.filter(t => !/[가-힣]/.test(t)), englishTitle || ''].filter(Boolean),
+            /[가-힣]/.test(cleanTitle) ? cleanTitle : '', isPerformer, playingSec, [...original.dashParts, ...original.artists]);
         originalArtistLookup.catch(() => { });
     }
     const originalArtistScripts = [...new Set(realOriginalArtists.filter(a => !isPerformer(a)).flatMap(a => [...scriptsOf(a)]))].filter(sc => sc !== 'latin');
@@ -1195,9 +1238,9 @@ app.get('/lyrics', async (req, res) => {
     if (videoId && playerState.videoId === videoId) {
         const koreanCover = /한국어|korean|韓国語/i.test(title);
         const originalLang = isCover && !koreanCover && [...original.tracks, ...original.artists].some(t => JP_CHARS.test(t)) ? 'ja' : null;
-        const langs = [...new Set([koreanCover ? 'ko' : originalLang, detectTextLang(title), detectTextLang(cleanArtist)].filter(Boolean))];
         // 공식 음원(자동 생성 음원 영상)은 자막이 없는 경우가 많으므로 같은 곡의 뮤직비디오도 후보로 전달
         const candidates = pageCaptions.has(videoId) ? [] : await findMusicVideoIds(cleanTitle, cleanArtist, videoId);
+        const langs = [...new Set([koreanCover || candidates.koreanTitle ? 'ko' : originalLang, detectTextLang(title), detectTextLang(cleanArtist)].filter(Boolean))];
         const lyrics = await requestPageCaptions(videoId, langs, candidates);
         if (lyrics) return res.json({ lyrics, source: 'youtube' });
     }
