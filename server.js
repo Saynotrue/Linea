@@ -477,7 +477,21 @@ function parseOriginalSong(title, performer = '') {
         artistOnly.add(originalArtist);
         songPart = titleParts[1];
     }
-    const groups = [...songPart.matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => m[1].trim());
+    // 제목 바로 뒤에 띄어쓰기 없이 붙은 다른 언어 괄호는 제목 번역 (가수는 보통 띄어 씀. 예: "BOW AND ARROW (요네즈 켄시)")
+    //   - 일본어 제목 + 한글만 있는 괄호: "さよーならまたいつか！(안녕, 또 언젠가!)", "とんとんまーえ！(쿵쿵 앞-으로!)"
+    //   - 한글 제목 + 영어만 있는 대괄호: "행운을 빌어 줘[A journey] - 원필(DAY6)", "청록[Blue Rock] - it's"
+    const groups = [...songPart.matchAll(/[\[(（【]([^\])）】]+)[\])）】]/g)].map(m => {
+        const before = songPart.slice(0, m.index), g = m[1].trim();
+        const attached = before && !/\s$/.test(before) && !/[\[(（【\])）】]/.test(before);
+        const hangulOnly = /[가-힣]/.test(g) && !/[a-zA-Zぁ-ゟァ-ヿ一-龥]/.test(g);
+        const latinOnly = /[a-zA-Z]/.test(g) && !/[가-힣ぁ-ゟァ-ヿ一-龥]/.test(g);
+        if (attached && ((JP_CHARS.test(before) && !/[가-힣]/.test(before) && hangulOnly)
+            || (m[0][0] === '[' && /[가-힣]/.test(before) && !/[a-zA-Zぁ-ゟァ-ヿ一-龥]/.test(before) && latinOnly
+                && !/\b(cover|ver|version|live|mv|m\/v|official|prod|feat|ft|remix|lyrics?)\b/i.test(g)))) {
+            return null; // 가수 후보에서 뺌 (곡명 후보로도 쓰지 않음: "死神(사신)"의 사신이 대표 곡명이 되면 한국어 가사를 찾게 됨)
+        }
+        return g;
+    }).filter(Boolean);
     for (let g of groups) {
         // 괄호 안의 OST 표기는 가수 이름이 아님 → 그 조각만 빼고 나머지(원곡 가수 등)는 사용
         //   예: "요네즈 켄시ㅣ그대들은 어떻게 살 것인가 OST" → 요네즈 켄시, "강철의 연금술사 OST 鋼の錬金術師, SID" → SID
@@ -646,7 +660,8 @@ async function lookupOriginalArtist(names, koreanTitle, isPerformer, playingSec 
         if (base) { counts.set(base, counts.get(base) + c); counts.delete(k); }
     }
     const [top, second] = [...counts].sort((a, b) => b[1] - a[1]);
-    const result = hinted ? display.get(hinted) : top && top[1] >= 2 && (!second || top[1] > second[1]) ? display.get(top[0]) : null;
+    // 검색이 하나라도 실패(과부하)했으면 남은 결과만으로 세지 않음 (예: BLACKHOLE 검색이 429로 실패 → IVE 검색 결과만 남아 Rebekka Bakken)
+    const result = hinted ? display.get(hinted) : !failed && top && top[1] >= 2 && (!second || top[1] > second[1]) ? display.get(top[0]) : null;
     if (result) console.log(`[가사 검색] 🎤 원곡 가수 확인: ${[...new Set(queries)].join(' / ')} → ${result}`);
     if (result || !failed) cacheSet(originalArtistCache, key, result); // lrclib이 바빠서 못 찾은 경우는 다음에 다시 시도
     return result;
@@ -1093,7 +1108,11 @@ app.get('/lyrics', async (req, res) => {
         // 제목에 적힌 원곡 가수 이름이 한글/일본어면 가사에도 그 문자가 있어야 같은 곡으로 봄
         //   (예: BE SOMEBODY (육성재) cover ↔ "Be Somebody / slimdan"은 가수 이름 문자만 달라 통과했지만 가사가 전부 영어)
         //   유튜브 뮤직 가수(커버 가수일 수 있음)는 기준에서 제외 (예: 怪獣の花唄 / 아이리 칸나 → 일본어 원곡 가사가 맞음)
-        if (r.syncedLyrics && !lyricsMatchOriginalArtistScript(r.syncedLyrics)) return false;
+        //   단, 결과 가수 이름이 한글/일본어이고 가사도 그 문자면 통과: 원곡 가수를 한글로 옮겨 적은 경우
+        //   (예: "BOW AND ARROW (요네즈 켄시)" ↔ "BOW AND ARROW / 米津玄師"의 일본어 가사)
+        const resultNativeScripts = resultArtistScripts.filter(sc => sc !== 'latin');
+        if (r.syncedLyrics && !lyricsMatchOriginalArtistScript(r.syncedLyrics)
+            && !resultNativeScripts.some(sc => scriptShare(r.syncedLyrics, sc) >= 0.25)) return false;
         return true;
     };
 
@@ -1109,6 +1128,10 @@ app.get('/lyrics', async (req, res) => {
     for (const [params, expectLang] of queries) {
         const key = JSON.stringify(params);
         if (tried.has(key)) continue;
+        // 곡명 후보가 부른 사람 이름의 일부면 곡명이 아님 (예: "마시로 - 웃는남자 방구석 뮤지컬"의 마시로 = 네네코 마시로
+        //   → "마시로"로 검색해 곡명에 이름이 들어간 "Pale (MIMI) / 네네코 마시로 Cover" 가사가 붙던 문제)
+        const nTrack = normalize(params.track_name);
+        if (nTrack && performerNames.some(p => p.includes(nTrack))) continue;
         if (tried.size >= MAX_LRCLIB_REQUESTS) break;
         tried.add(key);
         try {
@@ -1151,6 +1174,8 @@ app.get('/lyrics', async (req, res) => {
             original.tracks[0] ? `${original.tracks[0]} ${realOriginalArtists[0] || ''}`.trim() : null, // 커버곡: 일본어 원제 + 원곡 가수
             // 제목 괄호 안의 원곡 가수 (예: "BE SOMEBODY (육성재) / 아라하시 타비 Cover" → "BE SOMEBODY 육성재")
             realOriginalArtists[0] ? `${cleanTitle} ${realOriginalArtists[0]}` : null,
+            // "곡명 - 원곡 가수" 형태는 어느 쪽이 가수인지 몰라 둘 다 곡명 후보로 남으므로 두 조각을 그대로 (예: "청록[Blue Rock] - it's" → "청록 it's")
+            original.dashParts.length === 2 ? original.dashParts.join(' ') : null,
             `${cleanTitle} ${cleanArtist}`.trim(),
             englishTitle && englishMeta?.artist ? `${englishTitle} ${englishMeta.artist}` : null,
         ].filter(Boolean))].slice(0, 2);
